@@ -132,13 +132,12 @@ def build_authorization_url(state: str) -> str:
             status_code=503,
         )
     params = {
-        "enable_fb_login": "0",
-        "force_authentication": "1",
         "client_id": settings.meta_app_id,
         "redirect_uri": settings.meta_redirect_uri,
         "response_type": "code",
         "scope": ",".join(settings.meta_oauth_scopes),
         "state": state,
+        "force_reauth": "true",
     }
     return f"{settings.meta_oauth_authorize_url}?{urlencode(params)}"
 
