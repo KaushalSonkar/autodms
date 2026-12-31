@@ -1,0 +1,152 @@
+"""Application configuration loaded strictly from environment variables."""
+
+from functools import lru_cache
+from typing import Literal
+
+from cryptography.fernet import Fernet
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=(".env", "../.env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    # Environment
+    app_name: str = "ReplyFlow"
+    environment: Literal["development", "staging", "production", "test"] = "development"
+    debug: bool = False
+
+    # Database
+    database_url: str = "sqlite:///./instadms_dev.db"
+
+    # Security keys (never hardcoded; must be set via env in production)
+    secret_key: str = ""
+    encryption_key: str = ""
+
+    # Meta / Instagram API with Instagram Login
+    meta_app_id: str = ""
+    meta_app_secret: str = ""
+    meta_redirect_uri: str = "http://localhost:3000/api/instagram/callback"
+    meta_webhook_verify_token: str = ""
+    meta_graph_api_version: str = "v25.0"
+
+    meta_oauth_authorize_url: str = "https://www.instagram.com/oauth/authorize"
+    meta_oauth_token_url: str = "https://api.instagram.com/oauth/access_token"
+    meta_graph_base_url: str = "https://graph.instagram.com"
+    meta_http_timeout_seconds: float = 20.0
+
+    # Minimum required scopes for Instagram API with Instagram Login (post Jan 2025 names)
+    meta_oauth_scopes: tuple[str, ...] = (
+        "instagram_business_basic",
+        "instagram_business_manage_comments",
+        "instagram_business_manage_messages",
+    )
+
+    # Frontend / CORS / Cookies
+    frontend_url: str = "http://localhost:3000"
+    cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
+    cookie_secure: bool = False
+    cookie_samesite: Literal["lax", "strict", "none"] = "lax"
+    session_cookie_name: str = "instadms_session"
+    csrf_cookie_name: str = "instadms_csrf"
+    session_ttl_hours: int = 168  # 7 days
+    password_reset_ttl_minutes: int = 30
+    oauth_state_ttl_minutes: int = 10
+
+    # Rate Limiting
+    rate_limit_per_minute: int = 120
+    auth_rate_limit_per_minute: int = 20
+
+    # Background Processing
+    enable_background_workers: bool = True
+    comment_poll_interval_seconds: int = Field(default=120, ge=30, le=3600)
+    token_refresh_check_interval_seconds: int = Field(default=21600, ge=60)
+    token_refresh_threshold_days: int = Field(default=15, ge=1, le=55)
+
+    # Optional SMTP for password reset emails
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_from_email: str = ""
+    smtp_use_tls: bool = True
+
+    @field_validator("database_url", mode="before")
+    @classmethod
+    def normalize_database_url(cls, value: str) -> str:
+        """Normalize Heroku-style postgres:// URLs to SQLAlchemy psycopg v3 format."""
+        if not value:
+            return value
+        if value.startswith("postgres://"):
+            return "postgresql+psycopg://" + value[len("postgres://") :]
+        if value.startswith("postgresql://") and "+psycopg" not in value:
+            return "postgresql+psycopg://" + value[len("postgresql://") :]
+        return value
+
+    @field_validator("meta_graph_api_version", mode="before")
+    @classmethod
+    def normalize_api_version(cls, value: str) -> str:
+        v = (value or "v25.0").strip().lstrip("/")
+        if not v.startswith("v"):
+            v = f"v{v}"
+        return v
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        origins = [o.strip().rstrip("/") for o in self.cors_origins.split(",") if o.strip()]
+        frontend = self.frontend_url.strip().rstrip("/")
+        if frontend and frontend not in origins:
+            origins.append(frontend)
+        return origins
+
+    @property
+    def meta_configured(self) -> bool:
+        return bool(
+            self.meta_app_id.strip()
+            and self.meta_app_secret.strip()
+            and self.meta_redirect_uri.strip()
+        )
+
+    @property
+    def meta_webhook_configured(self) -> bool:
+        return bool(self.meta_app_secret.strip() and self.meta_webhook_verify_token.strip())
+
+    @property
+    def smtp_configured(self) -> bool:
+        return bool(self.smtp_host.strip() and self.smtp_from_email.strip())
+
+    @property
+    def graph_api_versioned_url(self) -> str:
+        return f"{self.meta_graph_base_url.rstrip('/')}/{self.meta_graph_api_version}"
+
+    def validate_runtime_secrets(self) -> None:
+        """Validate required cryptographic secrets at startup."""
+        if self.environment == "production":
+            missing = []
+            if not self.secret_key or len(self.secret_key) < 32:
+                missing.append("SECRET_KEY (min 32 chars)")
+            if not self.encryption_key:
+                missing.append("ENCRYPTION_KEY (valid Fernet key)")
+            if self.database_url.startswith("sqlite"):
+                missing.append("DATABASE_URL (PostgreSQL required in production)")
+            if missing:
+                raise RuntimeError(
+                    "Missing or invalid production environment variables: " + ", ".join(missing)
+                )
+        if self.encryption_key:
+            try:
+                Fernet(self.encryption_key.encode("utf-8"))
+            except Exception as exc:
+                raise RuntimeError(
+                    "ENCRYPTION_KEY must be a valid URL-safe base64-encoded 32-byte Fernet key."
+                ) from exc
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
