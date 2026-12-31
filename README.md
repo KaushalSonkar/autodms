@@ -1,5 +1,7 @@
 # ReplyFlow — Instagram Comment-to-DM Automation SaaS
 
+[![Deploy to Heroku](https://www.herokucdn.com/deploy/button.svg)](https://heroku.com/deploy?template=https://github.com/KaushalSonkar/autodms)
+
 A production-oriented, multi-user SaaS platform that lets creators and businesses connect their **Instagram Creator or Business account** via official **Meta Instagram OAuth**, choose a specific **Reel**, configure comment trigger keywords, and automatically send compliant private DM replies using Meta's official **Private Replies API**.
 
 > **Zero fake data policy:** No mock Instagram accounts, fabricated Reels, simulated comments, or fake delivery analytics are used in runtime mode. If Meta credentials are not configured, the dashboard truthfully reports the missing setup variables and disables OAuth initiation until configured.
@@ -199,7 +201,9 @@ Deploy **both Next.js frontend and FastAPI backend in ONE Railway app** backed b
 
 ## Heroku Deployment (Single-Dyno Container + MongoDB Atlas)
 
-Deploy **both Next.js frontend and FastAPI backend in ONE Heroku dyno** using `heroku.yml` + `Dockerfile` + `start.sh` (backed by MongoDB Atlas — no Heroku Postgres add-on needed).
+[![Deploy to Heroku](https://www.herokucdn.com/deploy/button.svg)](https://heroku.com/deploy?template=https://github.com/KaushalSonkar/autodms)
+
+Deploy **both Next.js frontend and FastAPI backend in ONE Heroku dyno** using `app.json` + `heroku.yml` + `Dockerfile` + `start.sh` (backed by MongoDB Atlas — no Heroku Postgres add-on needed).
 
 1. Create a Heroku app (Dashboard or CLI):
    ```bash
