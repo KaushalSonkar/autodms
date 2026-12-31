@@ -164,35 +164,30 @@ docker compose up --build
 
 ---
 
-## Railway Deployment (Recommended All-in-One HTTPS Host)
+## Railway Deployment (Single-App Recommended!)
 
-Railway hosts PostgreSQL, the FastAPI backend (including background polling worker), and the Next.js frontend under one project with free HTTPS domains.
+Deploy **both Next.js frontend and FastAPI backend in ONE Railway app** with one HTTPS domain (`Dockerfile` + `start.sh` + `railway.json` at the repo root), plus one PostgreSQL database.
 
-1. Push the project files (`backend/`, `frontend/`, `docker-compose.yml`, `.env.example`, `README.md`) to a GitHub repository.
-2. In [Railway](https://railway.com), create a **New Project**:
-   - **Add PostgreSQL** (`+ New` → `Database` → `Add PostgreSQL`).
-   - **Add Backend service** (`+ New` → `GitHub Repo` → set **Root Directory** to `backend`). Railway detects `railway.json` + `Dockerfile`, runs `alembic upgrade head`, and starts Uvicorn on `${PORT}`. Generate a public domain under **Settings → Networking**.
-   - **Add Frontend service** (`+ New` → `GitHub Repo` → set **Root Directory** to `frontend`). Generate a public domain under **Settings → Networking**.
-3. Configure **Backend Variables**:
+1. In [Railway](https://railway.com), create a **New Project**:
+   - **Add PostgreSQL:** `+ New` → `Database` → `Add PostgreSQL`.
+   - **Add App service:** `+ New` → `GitHub Repo` → select `KaushalSonkar/autodms` (**leave Root Directory empty / `/`**).
+   - **Settings → Networking → Generate Domain** (gives you `https://<your-app>.up.railway.app`).
+2. Add these **Variables** on the App service (Railway automatically derives `FRONTEND_URL`, `CORS_ORIGINS`, and `META_REDIRECT_URI` from `RAILWAY_PUBLIC_DOMAIN`!):
    - `DATABASE_URL` = `${{Postgres.DATABASE_URL}}`
    - `ENVIRONMENT` = `production`
    - `COOKIE_SECURE` = `true`
    - `SECRET_KEY` = *(32+ char random string)*
    - `ENCRYPTION_KEY` = *(valid Fernet key)*
-   - `FRONTEND_URL` = `https://<frontend-domain>.up.railway.app`
-   - `CORS_ORIGINS` = `https://<frontend-domain>.up.railway.app`
-   - `META_REDIRECT_URI` = `https://<frontend-domain>.up.railway.app/api/instagram/callback`
-   - `META_WEBHOOK_VERIFY_TOKEN` = *(random string)*
+   - `META_WEBHOOK_VERIFY_TOKEN` = *(any strong random string)*
    - `META_GRAPH_API_VERSION` = `v25.0`
-   - `META_APP_ID` / `META_APP_SECRET` *(leave empty initially until you create your Meta App using the HTTPS URLs above, then fill and redeploy)*
-4. Configure **Frontend Variables** *(important: Next.js rewrites read `BACKEND_URL` at build time, so redeploy Frontend after setting it)*:
-   - `BACKEND_URL` = `https://<backend-domain>.up.railway.app`
-   - `NEXT_PUBLIC_APP_NAME` = `ReplyFlow`
-5. After both services show **Online**, use these URLs in Meta Developer App:
-   - OAuth Redirect URI: `https://<frontend-domain>.up.railway.app/api/instagram/callback`
-   - Webhook Callback URL: `https://<backend-domain>.up.railway.app/api/webhooks/instagram`
-   - Privacy Policy URL: `https://<frontend-domain>.up.railway.app/privacy`
-   - Terms URL: `https://<frontend-domain>.up.railway.app/terms`
+   - `META_APP_ID` / `META_APP_SECRET` *(add once your Meta App is created, then redeploy)*
+3. Use these single-domain HTTPS URLs in Meta Developer App:
+   - **OAuth Redirect URI:** `https://<your-app>.up.railway.app/api/instagram/callback`
+   - **Webhook Callback URL:** `https://<your-app>.up.railway.app/api/webhooks/instagram`
+   - **Privacy Policy URL:** `https://<your-app>.up.railway.app/privacy`
+   - **Terms URL:** `https://<your-app>.up.railway.app/terms`
+
+*(Alternatively, you can still deploy `backend/` and `frontend/` as two separate Railway services using `backend/railway.json` and `frontend/railway.json` — set `BACKEND_URL` on the frontend service before building.)*
 
 ---
 

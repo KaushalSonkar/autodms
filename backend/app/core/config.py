@@ -1,5 +1,6 @@
 """Application configuration loaded strictly from environment variables."""
 
+import os
 from functools import lru_cache
 from typing import Literal
 
@@ -31,7 +32,7 @@ class Settings(BaseSettings):
     # Meta / Instagram API with Instagram Login
     meta_app_id: str = ""
     meta_app_secret: str = ""
-    meta_redirect_uri: str = "http://localhost:3000/api/instagram/callback"
+    meta_redirect_uri: str = ""
     meta_webhook_verify_token: str = ""
     meta_graph_api_version: str = "v25.0"
 
@@ -48,8 +49,8 @@ class Settings(BaseSettings):
     )
 
     # Frontend / CORS / Cookies
-    frontend_url: str = "http://localhost:3000"
-    cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
+    frontend_url: str = ""
+    cors_origins: str = ""
     cookie_secure: bool = False
     cookie_samesite: Literal["lax", "strict", "none"] = "lax"
     session_cookie_name: str = "instadms_session"
@@ -95,6 +96,21 @@ class Settings(BaseSettings):
         if not v.startswith("v"):
             v = f"v{v}"
         return v
+
+    def model_post_init(self, __context) -> None:
+        """Auto-derive public URLs on Railway single-service deployments when not explicitly set."""
+        railway_domain = os.environ.get("RAILWAY_PUBLIC_DOMAIN", "").strip().strip("/")
+        default_base = f"https://{railway_domain}" if railway_domain else "http://localhost:3000"
+        if not self.frontend_url.strip():
+            self.frontend_url = default_base
+        if not self.cors_origins.strip():
+            self.cors_origins = (
+                default_base
+                if railway_domain
+                else "http://localhost:3000,http://127.0.0.1:3000"
+            )
+        if not self.meta_redirect_uri.strip():
+            self.meta_redirect_uri = f"{self.frontend_url.rstrip('/')}/api/instagram/callback"
 
     @property
     def cors_origin_list(self) -> list[str]:
