@@ -1,50 +1,26 @@
 services:
-  postgres:
-    image: postgres:17-alpine
+  mongo:
+    image: mongo:7
     restart: unless-stopped
-    environment:
-      POSTGRES_DB: instadms
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
     ports:
-      - "5432:5432"
+      - "27017:27017"
     volumes:
-      - pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d instadms"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
+      - mongodata:/data/db
 
-  backend:
+  app:
     build:
-      context: ./backend
+      context: .
     restart: unless-stopped
     env_file:
       - ./.env
     environment:
-      DATABASE_URL: postgresql+psycopg://postgres:${POSTGRES_PASSWORD:-postgres}@postgres:5432/instadms
-      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
-      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
-    ports:
-      - "8000:8000"
-    depends_on:
-      postgres:
-        condition: service_healthy
-
-  frontend:
-    build:
-      context: ./frontend
-      args:
-        BACKEND_URL: http://backend:8000
-    restart: unless-stopped
-    environment:
-      BACKEND_URL: http://backend:8000
-      NEXT_PUBLIC_APP_NAME: ${NEXT_PUBLIC_APP_NAME:-ReplyFlow}
+      MONGODB_URL: ${MONGODB_URL:-mongodb://mongo:27017/replyflow}
+      MONGODB_DB_NAME: ${MONGODB_DB_NAME:-replyflow}
+      PORT: 3000
     ports:
       - "3000:3000"
     depends_on:
-      - backend
+      - mongo
 
 volumes:
-  pgdata:
+  mongodata:

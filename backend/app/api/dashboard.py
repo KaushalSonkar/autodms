@@ -1,16 +1,16 @@
-"""Dashboard overview analytics, activity logs, and system integration status endpoints."""
+"""Dashboard overview analytics, activity logs, and system integration status endpoints (MongoDB)."""
 
 import math
-from typing import Optional
+import re
+from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import case, func, or_, select
-from sqlalchemy.orm import Session
+from pymongo import DESCENDING
+from pymongo.database import Database
 
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.deps import AuthContext, get_current_auth
-from app.models.entities import Automation, InstagramAccount, ProcessedComment
 from app.schemas.api import (
     DashboardStatsResponse,
     IntegrationStatusResponse,
@@ -24,44 +24,49 @@ router = APIRouter(prefix="/api", tags=["Dashboard & Logs"])
 @router.get("/dashboard/stats", response_model=DashboardStatsResponse)
 def get_dashboard_stats(
     auth: AuthContext = Depends(get_current_auth),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> DashboardStatsResponse:
-    user_id = auth.user.id
+    user_id = auth.user["_id"]
 
-    connected_accounts = db.execute(
-        select(func.count(InstagramAccount.id)).where(InstagramAccount.user_id == user_id)
-    ).scalar_one()
+    connected_accounts = db.instagram_accounts.count_documents({"user_id": user_id})
 
-    auto_row = db.execute(
-        select(
-            func.count(Automation.id),
-            func.sum(case((Automation.status == "active", 1), else_=0)),
-            func.sum(case((Automation.status == "paused", 1), else_=0)),
-            func.sum(case((Automation.status == "draft", 1), else_=0)),
-        ).where(Automation.user_id == user_id)
-    ).one()
+    auto_status_counts = {"active": 0, "paused": 0, "draft": 0}
+    total_automations = 0
+    for row in db.automations.aggregate(
+        [
+            {"$match": {"user_id": user_id}},
+            {"$group": {"_id": "$status", "count": {"$sum": 1}}},
+        ]
+    ):
+        cnt = int(row["count"])
+        total_automations += cnt
+        if row["_id"] in auto_status_counts:
+            auto_status_counts[row["_id"]] = cnt
 
-    log_row = db.execute(
-        select(
-            func.count(ProcessedComment.id),
-            func.sum(case((ProcessedComment.reply_status == "success", 1), else_=0)),
-            func.sum(case((ProcessedComment.reply_status == "failed", 1), else_=0)),
-            func.sum(case((ProcessedComment.reply_status == "skipped", 1), else_=0)),
-            func.sum(case((ProcessedComment.reply_status == "pending", 1), else_=0)),
-        ).where(ProcessedComment.user_id == user_id)
-    ).one()
+    log_status_counts = {"success": 0, "failed": 0, "skipped": 0, "pending": 0}
+    comments_detected = 0
+    for row in db.processed_comments.aggregate(
+        [
+            {"$match": {"user_id": user_id}},
+            {"$group": {"_id": "$reply_status", "count": {"$sum": 1}}},
+        ]
+    ):
+        cnt = int(row["count"])
+        comments_detected += cnt
+        if row["_id"] in log_status_counts:
+            log_status_counts[row["_id"]] = cnt
 
     return DashboardStatsResponse(
-        connected_accounts=int(connected_accounts or 0),
-        total_automations=int(auto_row[0] or 0),
-        active_automations=int(auto_row[1] or 0),
-        paused_automations=int(auto_row[2] or 0),
-        draft_automations=int(auto_row[3] or 0),
-        comments_detected=int(log_row[0] or 0),
-        dm_replies_sent=int(log_row[1] or 0),
-        dm_replies_failed=int(log_row[2] or 0),
-        dm_replies_skipped=int(log_row[3] or 0),
-        dm_replies_pending=int(log_row[4] or 0),
+        connected_accounts=int(connected_accounts),
+        total_automations=total_automations,
+        active_automations=auto_status_counts["active"],
+        paused_automations=auto_status_counts["paused"],
+        draft_automations=auto_status_counts["draft"],
+        comments_detected=comments_detected,
+        dm_replies_sent=log_status_counts["success"],
+        dm_replies_failed=log_status_counts["failed"],
+        dm_replies_skipped=log_status_counts["skipped"],
+        dm_replies_pending=log_status_counts["pending"],
     )
 
 
@@ -74,70 +79,70 @@ def list_activity_logs(
     automation_id: Optional[str] = Query(default=None),
     search: Optional[str] = Query(default=None, max_length=120),
     auth: AuthContext = Depends(get_current_auth),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> LogsPageResponse:
-    base_query = (
-        select(ProcessedComment, Automation.automation_name, InstagramAccount.username)
-        .join(Automation, ProcessedComment.automation_id == Automation.id)
-        .join(InstagramAccount, ProcessedComment.instagram_account_id == InstagramAccount.id)
-        .where(ProcessedComment.user_id == auth.user.id)
-    )
-    count_query = select(func.count(ProcessedComment.id)).where(
-        ProcessedComment.user_id == auth.user.id
-    )
-
-    filters = []
+    user_id = auth.user["_id"]
+    query: dict[str, Any] = {"user_id": user_id}
     if status_filter and status_filter in {"success", "pending", "failed", "skipped"}:
-        filters.append(ProcessedComment.reply_status == status_filter)
+        query["reply_status"] = status_filter
     if source and source in {"webhook", "polling"}:
-        filters.append(ProcessedComment.detection_source == source)
+        query["detection_source"] = source
     if automation_id:
-        filters.append(ProcessedComment.automation_id == automation_id)
+        query["automation_id"] = automation_id
     if search and search.strip():
-        pattern = f"%{search.strip()}%"
-        filters.append(
-            or_(
-                ProcessedComment.comment_id.ilike(pattern),
-                ProcessedComment.reel_id.ilike(pattern),
-                ProcessedComment.comment_text.ilike(pattern),
-                ProcessedComment.matched_keyword.ilike(pattern),
-                ProcessedComment.commenter_username.ilike(pattern),
-            )
-        )
+        regex = {"$regex": re.escape(search.strip()), "$options": "i"}
+        query["$or"] = [
+            {"comment_id": regex},
+            {"reel_id": regex},
+            {"comment_text": regex},
+            {"matched_keyword": regex},
+            {"commenter_username": regex},
+        ]
 
-    for f in filters:
-        base_query = base_query.where(f)
-        count_query = count_query.where(f)
-
-    total = int(db.execute(count_query).scalar_one() or 0)
+    total = int(db.processed_comments.count_documents(query))
     total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
-    offset = (page - 1) * page_size
+    skip = (page - 1) * page_size
 
-    rows = db.execute(
-        base_query.order_by(ProcessedComment.processed_at.desc()).offset(offset).limit(page_size)
-    ).all()
+    docs = list(
+        db.processed_comments.find(query)
+        .sort("processed_at", DESCENDING)
+        .skip(skip)
+        .limit(page_size)
+    )
+
+    # Batch-lookup automation names & IG usernames without N+1 queries
+    auto_ids = list({d["automation_id"] for d in docs})
+    acc_ids = list({d["instagram_account_id"] for d in docs})
+    auto_names = {
+        str(a["_id"]): a.get("automation_name", "Deleted automation")
+        for a in db.automations.find({"_id": {"$in": auto_ids}}, {"automation_name": 1})
+    } if auto_ids else {}
+    acc_usernames = {
+        str(a["_id"]): a.get("username", "unknown")
+        for a in db.instagram_accounts.find({"_id": {"$in": acc_ids}}, {"username": 1})
+    } if acc_ids else {}
 
     items = [
         ProcessedCommentLogResponse(
-            id=pc.id,
-            automation_id=pc.automation_id,
-            automation_name=auto_name,
-            instagram_username=ig_username,
-            reel_id=pc.reel_id,
-            comment_id=pc.comment_id,
-            commenter_username=pc.commenter_username,
-            comment_text=pc.comment_text,
-            comment_timestamp=pc.comment_timestamp,
-            matched_keyword=pc.matched_keyword,
-            detection_source=pc.detection_source,
-            reply_status=pc.reply_status,
-            meta_message_id=pc.meta_message_id,
-            error_code=pc.error_code,
-            error_message=pc.error_message,
-            attempt_count=pc.attempt_count,
-            processed_at=pc.processed_at,
+            id=str(pc["_id"]),
+            automation_id=str(pc["automation_id"]),
+            automation_name=auto_names.get(str(pc["automation_id"]), "Automation"),
+            instagram_username=acc_usernames.get(str(pc["instagram_account_id"]), "unknown"),
+            reel_id=pc["reel_id"],
+            comment_id=pc["comment_id"],
+            commenter_username=pc.get("commenter_username"),
+            comment_text=pc.get("comment_text", ""),
+            comment_timestamp=pc.get("comment_timestamp"),
+            matched_keyword=pc.get("matched_keyword"),
+            detection_source=pc.get("detection_source", "webhook"),
+            reply_status=pc.get("reply_status", "pending"),
+            meta_message_id=pc.get("meta_message_id"),
+            error_code=pc.get("error_code"),
+            error_message=pc.get("error_message"),
+            attempt_count=int(pc.get("attempt_count", 1)),
+            processed_at=pc["processed_at"],
         )
-        for pc, auto_name, ig_username in rows
+        for pc in docs
     ]
 
     return LogsPageResponse(

@@ -1,16 +1,15 @@
-"""Core Comment-to-DM processing engine shared by Webhooks and compliant polling fallback."""
+"""Core Comment-to-DM processing engine shared by Webhooks and compliant polling fallback (MongoDB)."""
 
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Any, Optional
 
-from sqlalchemy import or_, select
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from pymongo.database import Database
+from pymongo.errors import DuplicateKeyError
 
 from app.core.security import decrypt_secret, ensure_utc, utc_now
-from app.models.entities import Automation, InstagramAccount, ProcessedComment
+from app.models.entities import new_id
 from app.services.keyword_matcher import match_keyword
 from app.services.meta_instagram import MetaAPIError, MetaInstagramClient, parse_meta_timestamp
 
@@ -41,23 +40,24 @@ class ProcessResult:
 
 
 async def process_comment_for_automation(
-    db: Session,
-    automation: Automation,
-    account: InstagramAccount,
+    db: Database,
+    automation: dict[str, Any],
+    account: dict[str, Any],
     comment: IncomingComment,
     meta_client: MetaInstagramClient,
 ) -> ProcessResult:
     """Evaluate one comment against one active automation and send at most one private reply."""
-    if automation.status != "active":
+    if automation.get("status") != "active":
         return ProcessResult(status="skipped", error="Automation is not active.")
 
-    # Never reply to comments authored by the connected account itself
+    own_ids = {account.get("instagram_user_id"), account.get("app_scoped_id")}
+    own_username = account.get("username") or ""
     if (
-        (comment.commenter_ig_id and comment.commenter_ig_id in {account.instagram_user_id, account.app_scoped_id})
+        (comment.commenter_ig_id and comment.commenter_ig_id in own_ids)
         or (
             comment.commenter_username
-            and account.username
-            and comment.commenter_username.casefold() == account.username.casefold()
+            and own_username
+            and comment.commenter_username.casefold() == own_username.casefold()
         )
     ):
         return ProcessResult(status="skipped", error="Own comment ignored.")
@@ -65,178 +65,206 @@ async def process_comment_for_automation(
     if comment.is_hidden:
         return ProcessResult(status="skipped", error="Hidden comment ignored.")
 
-    # Check if already processed (idempotency before API call)
-    existing = db.execute(
-        select(ProcessedComment).where(
-            ProcessedComment.automation_id == automation.id,
-            ProcessedComment.comment_id == comment.comment_id,
-        )
-    ).scalar_one_or_none()
+    existing = db.processed_comments.find_one(
+        {"automation_id": automation["_id"], "comment_id": comment.comment_id},
+        {"_id": 1},
+    )
     if existing:
-        return ProcessResult(status="duplicate", processed_comment_id=existing.id)
+        return ProcessResult(status="duplicate", processed_comment_id=str(existing["_id"]))
 
     matched_kw = match_keyword(
         comment.text,
-        automation.keywords or [],
-        match_mode=automation.match_mode,
-        case_sensitive=automation.case_sensitive,
+        automation.get("keywords") or [],
+        match_mode=automation.get("match_mode", "contains"),
+        case_sensitive=bool(automation.get("case_sensitive", False)),
     )
     if not matched_kw:
         return ProcessResult(status="no_match")
 
-    # Enforce Meta's 7-day Private Reply window before making API call
     comment_ts = ensure_utc(comment.comment_timestamp)
-    if comment_ts and (utc_now() - comment_ts) > PRIVATE_REPLY_MAX_AGE:
-        record = ProcessedComment(
-            automation_id=automation.id,
-            user_id=automation.user_id,
-            instagram_account_id=account.id,
-            reel_id=comment.reel_id,
-            comment_id=comment.comment_id,
-            commenter_ig_id=comment.commenter_ig_id,
-            commenter_username=comment.commenter_username,
-            comment_text=comment.text[:2000],
-            comment_timestamp=comment_ts,
-            matched_keyword=matched_kw,
-            detection_source=comment.source,
-            reply_status="skipped",
-            error_code="PRIVATE_REPLY_WINDOW_EXPIRED",
-            error_message="Skipped: comment is older than Meta's 7-day Private Reply window.",
-            attempt_count=0,
-            processed_at=utc_now(),
-        )
+    now = utc_now()
+
+    # Enforce Meta's 7-day Private Reply window before making API call
+    if comment_ts and (now - comment_ts) > PRIVATE_REPLY_MAX_AGE:
+        doc_id = new_id()
+        err_msg = "Skipped: comment is older than Meta's 7-day Private Reply window."
         try:
-            db.add(record)
-            db.commit()
-            db.refresh(record)
-            return ProcessResult(status="skipped", processed_comment_id=record.id, error=record.error_message)
-        except IntegrityError:
-            db.rollback()
+            db.processed_comments.insert_one(
+                {
+                    "_id": doc_id,
+                    "automation_id": automation["_id"],
+                    "user_id": automation["user_id"],
+                    "instagram_account_id": account["_id"],
+                    "reel_id": comment.reel_id,
+                    "comment_id": comment.comment_id,
+                    "commenter_ig_id": comment.commenter_ig_id,
+                    "commenter_username": comment.commenter_username,
+                    "comment_text": comment.text[:2000],
+                    "comment_timestamp": comment_ts,
+                    "matched_keyword": matched_kw,
+                    "detection_source": comment.source,
+                    "reply_status": "skipped",
+                    "meta_message_id": None,
+                    "error_code": "PRIVATE_REPLY_WINDOW_EXPIRED",
+                    "error_message": err_msg,
+                    "attempt_count": 0,
+                    "processed_at": now,
+                }
+            )
+            return ProcessResult(status="skipped", processed_comment_id=doc_id, error=err_msg)
+        except DuplicateKeyError:
             return ProcessResult(status="duplicate")
 
-    # Enforce Meta's one-private-reply-per-comment limit across multiple automations on the same account
-    already_replied_same_comment = db.execute(
-        select(ProcessedComment.id).where(
-            ProcessedComment.instagram_account_id == account.id,
-            ProcessedComment.comment_id == comment.comment_id,
-            ProcessedComment.reply_status.in_(["success", "pending"]),
-        )
-    ).first()
-    if already_replied_same_comment:
-        record = ProcessedComment(
-            automation_id=automation.id,
-            user_id=automation.user_id,
-            instagram_account_id=account.id,
-            reel_id=comment.reel_id,
-            comment_id=comment.comment_id,
-            commenter_ig_id=comment.commenter_ig_id,
-            commenter_username=comment.commenter_username,
-            comment_text=comment.text[:2000],
-            comment_timestamp=comment_ts,
-            matched_keyword=matched_kw,
-            detection_source=comment.source,
-            reply_status="skipped",
-            error_code="ALREADY_REPLIED_TO_COMMENT",
-            error_message="Skipped: a private reply was already sent for this comment by another automation.",
-            attempt_count=0,
-            processed_at=utc_now(),
-        )
-        try:
-            db.add(record)
-            db.commit()
-            return ProcessResult(status="skipped", processed_comment_id=record.id, error=record.error_message)
-        except IntegrityError:
-            db.rollback()
-            return ProcessResult(status="duplicate")
-
-    # Atomically claim comment row as 'pending' before sending DM (prevents race-condition duplicates)
-    record = ProcessedComment(
-        automation_id=automation.id,
-        user_id=automation.user_id,
-        instagram_account_id=account.id,
-        reel_id=comment.reel_id,
-        comment_id=comment.comment_id,
-        commenter_ig_id=comment.commenter_ig_id,
-        commenter_username=comment.commenter_username,
-        comment_text=comment.text[:2000],
-        comment_timestamp=comment_ts,
-        matched_keyword=matched_kw,
-        detection_source=comment.source,
-        reply_status="pending",
-        attempt_count=1,
-        processed_at=utc_now(),
+    # Enforce Meta's one-private-reply-per-comment limit across automations on same account
+    already_replied = db.processed_comments.find_one(
+        {
+            "instagram_account_id": account["_id"],
+            "comment_id": comment.comment_id,
+            "reply_status": {"$in": ["success", "pending"]},
+        },
+        {"_id": 1},
     )
+    if already_replied:
+        doc_id = new_id()
+        err_msg = "Skipped: a private reply was already sent for this comment by another automation."
+        try:
+            db.processed_comments.insert_one(
+                {
+                    "_id": doc_id,
+                    "automation_id": automation["_id"],
+                    "user_id": automation["user_id"],
+                    "instagram_account_id": account["_id"],
+                    "reel_id": comment.reel_id,
+                    "comment_id": comment.comment_id,
+                    "commenter_ig_id": comment.commenter_ig_id,
+                    "commenter_username": comment.commenter_username,
+                    "comment_text": comment.text[:2000],
+                    "comment_timestamp": comment_ts,
+                    "matched_keyword": matched_kw,
+                    "detection_source": comment.source,
+                    "reply_status": "skipped",
+                    "meta_message_id": None,
+                    "error_code": "ALREADY_REPLIED_TO_COMMENT",
+                    "error_message": err_msg,
+                    "attempt_count": 0,
+                    "processed_at": now,
+                }
+            )
+            return ProcessResult(status="skipped", processed_comment_id=doc_id, error=err_msg)
+        except DuplicateKeyError:
+            return ProcessResult(status="duplicate")
+
+    # Atomically claim comment row as 'pending' before sending DM (prevents race duplicates)
+    doc_id = new_id()
     try:
-        db.add(record)
-        db.commit()
-        db.refresh(record)
-    except IntegrityError:
-        db.rollback()
+        db.processed_comments.insert_one(
+            {
+                "_id": doc_id,
+                "automation_id": automation["_id"],
+                "user_id": automation["user_id"],
+                "instagram_account_id": account["_id"],
+                "reel_id": comment.reel_id,
+                "comment_id": comment.comment_id,
+                "commenter_ig_id": comment.commenter_ig_id,
+                "commenter_username": comment.commenter_username,
+                "comment_text": comment.text[:2000],
+                "comment_timestamp": comment_ts,
+                "matched_keyword": matched_kw,
+                "detection_source": comment.source,
+                "reply_status": "pending",
+                "meta_message_id": None,
+                "error_code": None,
+                "error_message": None,
+                "attempt_count": 1,
+                "processed_at": now,
+            }
+        )
+    except DuplicateKeyError:
         return ProcessResult(status="duplicate")
 
-    # Decrypt token safely and call official Meta Private Replies API
     try:
-        access_token = decrypt_secret(account.encrypted_access_token)
+        access_token = decrypt_secret(account["encrypted_access_token"])
     except ValueError as exc:
-        record.reply_status = "failed"
-        record.error_code = "TOKEN_DECRYPT_FAILED"
-        record.error_message = str(exc)
-        record.processed_at = utc_now()
-        db.commit()
-        return ProcessResult(status="failed", processed_comment_id=record.id, error=str(exc))
+        db.processed_comments.update_one(
+            {"_id": doc_id},
+            {
+                "$set": {
+                    "reply_status": "failed",
+                    "error_code": "TOKEN_DECRYPT_FAILED",
+                    "error_message": str(exc),
+                    "processed_at": utc_now(),
+                }
+            },
+        )
+        return ProcessResult(status="failed", processed_comment_id=doc_id, error=str(exc))
 
     try:
         resp = await meta_client.send_private_reply(
             access_token=access_token,
-            ig_user_id=account.instagram_user_id,
+            ig_user_id=account["instagram_user_id"],
             comment_id=comment.comment_id,
-            message_text=automation.dm_message,
+            message_text=automation["dm_message"],
         )
         meta_message_id = resp.get("message_id") or resp.get("id")
-        record.reply_status = "success"
-        record.meta_message_id = str(meta_message_id) if meta_message_id else None
-        record.error_code = None
-        record.error_message = None
-        record.processed_at = utc_now()
-        db.commit()
-        return ProcessResult(status="success", processed_comment_id=record.id)
+        db.processed_comments.update_one(
+            {"_id": doc_id},
+            {
+                "$set": {
+                    "reply_status": "success",
+                    "meta_message_id": str(meta_message_id) if meta_message_id else None,
+                    "error_code": None,
+                    "error_message": None,
+                    "processed_at": utc_now(),
+                }
+            },
+        )
+        return ProcessResult(status="success", processed_comment_id=doc_id)
     except MetaAPIError as exc:
-        if exc.is_private_reply_window_or_duplicate:
-            record.reply_status = "skipped"
-        else:
-            record.reply_status = "failed"
-        record.error_code = exc.error_code or f"HTTP_{exc.status_code}"
-        record.error_message = exc.message[:1000]
-        record.processed_at = utc_now()
-        db.commit()
+        final_status = "skipped" if exc.is_private_reply_window_or_duplicate else "failed"
+        err_code = exc.error_code or f"HTTP_{exc.status_code}"
+        err_msg = exc.message[:1000]
+        db.processed_comments.update_one(
+            {"_id": doc_id},
+            {
+                "$set": {
+                    "reply_status": final_status,
+                    "error_code": err_code,
+                    "error_message": err_msg,
+                    "processed_at": utc_now(),
+                }
+            },
+        )
         logger.warning(
             "Private reply failed for automation=%s comment=%s code=%s",
-            automation.id,
+            automation["_id"],
             comment.comment_id,
-            record.error_code,
+            err_code,
         )
         return ProcessResult(
-            status=record.reply_status,
-            processed_comment_id=record.id,
-            error=record.error_message,
+            status=final_status,
+            processed_comment_id=doc_id,
+            error=err_msg,
             rate_limited=exc.is_rate_limited,
         )
     except Exception as exc:
-        record.reply_status = "failed"
-        record.error_code = "UNEXPECTED_ERROR"
-        record.error_message = f"Unexpected network or server error: {type(exc).__name__}"
-        record.processed_at = utc_now()
-        db.commit()
-        logger.exception("Unexpected error sending private reply for comment=%s", comment.comment_id)
-        return ProcessResult(
-            status="failed",
-            processed_comment_id=record.id,
-            error=record.error_message,
+        err_msg = f"Unexpected network or server error: {type(exc).__name__}"
+        db.processed_comments.update_one(
+            {"_id": doc_id},
+            {
+                "$set": {
+                    "reply_status": "failed",
+                    "error_code": "UNEXPECTED_ERROR",
+                    "error_message": err_msg,
+                    "processed_at": utc_now(),
+                }
+            },
         )
+        logger.exception("Unexpected error sending private reply for comment=%s", comment.comment_id)
+        return ProcessResult(status="failed", processed_comment_id=doc_id, error=err_msg)
 
 
 async def process_webhook_comment_event(
-    db: Session,
+    db: Database,
     entry_ig_id: str,
     comment_value: dict,
     meta_client: MetaInstagramClient,
@@ -251,25 +279,22 @@ async def process_webhook_comment_event(
         logger.info("Ignoring comment webhook event missing comment_id or media.id.")
         return []
 
-    account = db.execute(
-        select(InstagramAccount).where(
-            or_(
-                InstagramAccount.instagram_user_id == entry_ig_id,
-                InstagramAccount.app_scoped_id == entry_ig_id,
-            )
-        )
-    ).scalar_one_or_none()
+    account = db.instagram_accounts.find_one(
+        {"$or": [{"instagram_user_id": entry_ig_id}, {"app_scoped_id": entry_ig_id}]}
+    )
     if not account:
         logger.info("Ignoring comment webhook for unknown IG account entry_id=%s.", entry_ig_id)
         return []
 
-    automations = db.execute(
-        select(Automation).where(
-            Automation.instagram_account_id == account.id,
-            Automation.reel_id == reel_id,
-            Automation.status == "active",
+    automations = list(
+        db.automations.find(
+            {
+                "instagram_account_id": account["_id"],
+                "reel_id": reel_id,
+                "status": "active",
+            }
         )
-    ).scalars().all()
+    )
     if not automations:
         return []
 
@@ -294,15 +319,15 @@ async def process_webhook_comment_event(
 
 
 async def poll_automation_comments(
-    db: Session,
-    automation: Automation,
+    db: Database,
+    automation: dict[str, Any],
     meta_client: MetaInstagramClient,
     *,
     max_pages: int = 2,
 ) -> dict:
     """Compliant polling fallback: GET /{reel_id}/comments for a single active automation."""
     summary = {
-        "automation_id": automation.id,
+        "automation_id": str(automation["_id"]),
         "comments_fetched": 0,
         "comments_matched": 0,
         "replies_sent": 0,
@@ -311,28 +336,32 @@ async def poll_automation_comments(
         "error": None,
     }
 
-    account = db.get(InstagramAccount, automation.instagram_account_id)
+    account = db.instagram_accounts.find_one({"_id": automation["instagram_account_id"]})
     if not account:
         summary["error"] = "Connected Instagram account no longer exists."
-        automation.last_polled_at = utc_now()
-        automation.last_poll_error = summary["error"]
-        db.commit()
+        db.automations.update_one(
+            {"_id": automation["_id"]},
+            {"$set": {"last_polled_at": utc_now(), "last_poll_error": summary["error"]}},
+        )
         return summary
 
-    if account.token_expires_at and ensure_utc(account.token_expires_at) <= utc_now():
+    expires_at = ensure_utc(account.get("token_expires_at"))
+    if expires_at and expires_at <= utc_now():
         summary["error"] = "Instagram access token has expired. Please reconnect your account."
-        automation.last_polled_at = utc_now()
-        automation.last_poll_error = summary["error"]
-        db.commit()
+        db.automations.update_one(
+            {"_id": automation["_id"]},
+            {"$set": {"last_polled_at": utc_now(), "last_poll_error": summary["error"]}},
+        )
         return summary
 
     try:
-        access_token = decrypt_secret(account.encrypted_access_token)
+        access_token = decrypt_secret(account["encrypted_access_token"])
     except ValueError as exc:
         summary["error"] = str(exc)
-        automation.last_polled_at = utc_now()
-        automation.last_poll_error = summary["error"]
-        db.commit()
+        db.automations.update_one(
+            {"_id": automation["_id"]},
+            {"$set": {"last_polled_at": utc_now(), "last_poll_error": summary["error"]}},
+        )
         return summary
 
     after_cursor: Optional[str] = None
@@ -340,7 +369,7 @@ async def poll_automation_comments(
         for _ in range(max_pages):
             payload = await meta_client.list_media_comments(
                 access_token=access_token,
-                media_id=automation.reel_id,
+                media_id=automation["reel_id"],
                 limit=50,
                 after=after_cursor,
             )
@@ -353,7 +382,7 @@ async def poll_automation_comments(
                 from_obj = raw.get("from") if isinstance(raw.get("from"), dict) else {}
                 incoming = IncomingComment(
                     comment_id=comment_id,
-                    reel_id=automation.reel_id,
+                    reel_id=automation["reel_id"],
                     text=str(raw.get("text") or ""),
                     commenter_ig_id=str(from_obj["id"]) if from_obj.get("id") is not None else None,
                     commenter_username=raw.get("username") or from_obj.get("username"),
@@ -375,7 +404,9 @@ async def poll_automation_comments(
                     summary["replies_skipped"] += 1
 
                 if result.rate_limited:
-                    summary["error"] = "Meta API rate limit reached. Polling paused until next cycle."
+                    summary["error"] = (
+                        "Meta API rate limit reached. Polling paused until next cycle."
+                    )
                     break
 
             if summary["error"]:
@@ -383,24 +414,26 @@ async def poll_automation_comments(
 
             paging = payload.get("paging") if isinstance(payload.get("paging"), dict) else {}
             cursors = paging.get("cursors") if isinstance(paging.get("cursors"), dict) else {}
-            next_url = paging.get("next")
-            after_cursor = cursors.get("after") if next_url else None
+            after_cursor = cursors.get("after") if paging.get("next") else None
             if not after_cursor:
                 break
 
-        automation.last_polled_at = utc_now()
-        automation.last_poll_error = summary["error"]
-        db.commit()
+        db.automations.update_one(
+            {"_id": automation["_id"]},
+            {"$set": {"last_polled_at": utc_now(), "last_poll_error": summary["error"]}},
+        )
     except MetaAPIError as exc:
         summary["error"] = f"Meta API error ({exc.error_code or exc.status_code}): {exc.message}"
-        automation.last_polled_at = utc_now()
-        automation.last_poll_error = summary["error"][:1000]
-        db.commit()
+        db.automations.update_one(
+            {"_id": automation["_id"]},
+            {"$set": {"last_polled_at": utc_now(), "last_poll_error": summary["error"][:1000]}},
+        )
     except Exception as exc:
         summary["error"] = f"Polling failed: {type(exc).__name__}"
-        automation.last_polled_at = utc_now()
-        automation.last_poll_error = summary["error"]
-        db.commit()
-        logger.exception("Unexpected polling error for automation=%s", automation.id)
+        db.automations.update_one(
+            {"_id": automation["_id"]},
+            {"$set": {"last_polled_at": utc_now(), "last_poll_error": summary["error"]}},
+        )
+        logger.exception("Unexpected polling error for automation=%s", automation["_id"])
 
     return summary

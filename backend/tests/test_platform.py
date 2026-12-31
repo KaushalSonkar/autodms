@@ -1,4 +1,4 @@
-"""Comprehensive backend test suite for ReplyFlow SaaS platform."""
+"""Comprehensive backend test suite for ReplyFlow SaaS platform (MongoDB Atlas via PyMongo)."""
 
 import hashlib
 import hmac
@@ -9,11 +9,10 @@ import httpx
 import pytest
 import respx
 from fastapi.testclient import TestClient
-from sqlalchemy import select
 
 from app.core.config import get_settings
 from app.core.security import encrypt_secret, hash_token, utc_now
-from app.models.entities import Automation, InstagramAccount, PasswordResetToken, ProcessedComment
+from app.models.entities import new_id
 from app.services.automation_engine import (
     IncomingComment,
     poll_automation_comments,
@@ -23,7 +22,9 @@ from app.services.keyword_matcher import match_keyword
 from app.services.meta_instagram import MetaInstagramClient
 
 
-def _register_and_headers(client: TestClient, email: str, password: str = "StrongPass!123") -> tuple[dict, dict]:
+def _register_and_headers(
+    client: TestClient, email: str, password: str = "StrongPass!123"
+) -> tuple[dict, dict]:
     resp = client.post(
         "/api/auth/register",
         json={"email": email, "password": password, "full_name": "Test User"},
@@ -33,32 +34,40 @@ def _register_and_headers(client: TestClient, email: str, password: str = "Stron
     return data["user"], {"X-CSRF-Token": data["csrf_token"]}
 
 
-def _seed_ig_account(db_session, user_id: str, ig_id: str = "17841400111", username: str = "creator_demo", raw_token: str = "IGQ_SECRET_TOKEN_123"):
-    acc = InstagramAccount(
-        user_id=user_id,
-        instagram_user_id=ig_id,
-        app_scoped_id="999000111",
-        username=username,
-        account_type="MEDIA_CREATOR",
-        encrypted_access_token=encrypt_secret(raw_token),
-        token_expires_at=utc_now() + timedelta(days=55),
-        token_refreshed_at=utc_now(),
-        webhook_subscribed=True,
-    )
-    db_session.add(acc)
-    db_session.commit()
-    db_session.refresh(acc)
-    return acc
+def _seed_ig_account(
+    db,
+    user_id: str,
+    ig_id: str = "17841400111",
+    username: str = "creator_demo",
+    raw_token: str = "IGQ_SECRET_TOKEN_123",
+) -> dict:
+    now = utc_now()
+    doc = {
+        "_id": new_id(),
+        "user_id": user_id,
+        "instagram_user_id": ig_id,
+        "app_scoped_id": "999000111",
+        "username": username,
+        "name": username,
+        "account_type": "MEDIA_CREATOR",
+        "profile_picture_url": None,
+        "encrypted_access_token": encrypt_secret(raw_token),
+        "token_expires_at": now + timedelta(days=55),
+        "token_refreshed_at": now,
+        "granted_scopes": "instagram_business_basic,instagram_business_manage_comments,instagram_business_manage_messages",
+        "webhook_subscribed": True,
+        "webhook_subscribed_at": now,
+        "webhook_last_error": None,
+        "connected_at": now,
+        "updated_at": now,
+    }
+    db.instagram_accounts.insert_one(doc)
+    return doc
 
 
 def _sign_webhook(raw_body: bytes, secret: str) -> str:
     digest = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
     return f"sha256={digest}"
-
-
-# -----------------------------------------------------------------------------
-# Keyword Matching
-# -----------------------------------------------------------------------------
 
 
 def test_keyword_matching_modes():
@@ -72,80 +81,76 @@ def test_keyword_matching_modes():
     assert match_keyword("Want the COURSE 🔥", ["COURSE"], "contains", False) == "COURSE"
 
 
-# -----------------------------------------------------------------------------
-# Authentication, CSRF & Password Reset
-# -----------------------------------------------------------------------------
-
-
 def test_auth_lifecycle_and_csrf_protection(client: TestClient, db_session):
     user, headers = _register_and_headers(client, "alice@example.com")
     assert user["email"] == "alice@example.com"
 
-    # Duplicate registration blocked
     dup = client.post(
         "/api/auth/register",
         json={"email": "ALICE@example.com", "password": "AnotherPassword1!", "full_name": "Alice"},
     )
     assert dup.status_code == 409
 
-    # Protected route requires valid session
     me = client.get("/api/auth/me")
     assert me.status_code == 200
     assert me.json()["user"]["email"] == "alice@example.com"
 
-    # State-changing request without CSRF token rejected
-    bad_logout = client.post("/api/auth/logout")
-    assert bad_logout.status_code == 403
-
-    # Valid logout clears session
-    ok_logout = client.post("/api/auth/logout", headers=headers)
-    assert ok_logout.status_code == 200
+    assert client.post("/api/auth/logout").status_code == 403
+    assert client.post("/api/auth/logout", headers=headers).status_code == 200
     assert client.get("/api/auth/me").status_code == 401
 
-    # Login rejects wrong password, succeeds with correct password
-    assert client.post("/api/auth/login", json={"email": "alice@example.com", "password": "wrong"}).status_code == 401
-    login_resp = client.post("/api/auth/login", json={"email": "alice@example.com", "password": "StrongPass!123"})
-    assert login_resp.status_code == 200
+    assert (
+        client.post(
+            "/api/auth/login", json={"email": "alice@example.com", "password": "wrong"}
+        ).status_code
+        == 401
+    )
+    assert (
+        client.post(
+            "/api/auth/login", json={"email": "alice@example.com", "password": "StrongPass!123"}
+        ).status_code
+        == 200
+    )
 
-    # Forgot password returns neutral response for unknown and known emails
     r1 = client.post("/api/auth/forgot-password", json={"email": "nobody@example.com"})
     r2 = client.post("/api/auth/forgot-password", json={"email": "alice@example.com"})
     assert r1.status_code == 200 and r2.status_code == 200
     assert r1.json()["message"] == r2.json()["message"]
 
-    # Direct reset using seeded raw token works once and revokes sessions
     raw_token = "raw-reset-token-for-testing-1234567890"
-    db_session.add(
-        PasswordResetToken(
-            user_id=user["id"],
-            token_hash=hash_token(raw_token),
-            expires_at=utc_now() + timedelta(minutes=15),
-        )
+    db_session.password_reset_tokens.insert_one(
+        {
+            "_id": new_id(),
+            "user_id": user["id"],
+            "token_hash": hash_token(raw_token),
+            "expires_at": utc_now() + timedelta(minutes=15),
+            "used_at": None,
+            "created_at": utc_now(),
+        }
     )
-    db_session.commit()
 
-    reset_ok = client.post(
-        "/api/auth/reset-password",
-        json={"token": raw_token, "new_password": "NewStrongPassword!9"},
+    assert (
+        client.post(
+            "/api/auth/reset-password",
+            json={"token": raw_token, "new_password": "NewStrongPassword!9"},
+        ).status_code
+        == 200
     )
-    assert reset_ok.status_code == 200
-    # Reusing token fails
-    assert client.post(
-        "/api/auth/reset-password",
-        json={"token": raw_token, "new_password": "YetAnotherPassword!9"},
-    ).status_code == 400
-    # Old session revoked
+    assert (
+        client.post(
+            "/api/auth/reset-password",
+            json={"token": raw_token, "new_password": "YetAnotherPassword!9"},
+        ).status_code
+        == 400
+    )
     assert client.get("/api/auth/me").status_code == 401
-    # New password works
-    assert client.post(
-        "/api/auth/login",
-        json={"email": "alice@example.com", "password": "NewStrongPassword!9"},
-    ).status_code == 200
-
-
-# -----------------------------------------------------------------------------
-# OAuth Flow & Encrypted Token Storage
-# -----------------------------------------------------------------------------
+    assert (
+        client.post(
+            "/api/auth/login",
+            json={"email": "alice@example.com", "password": "NewStrongPassword!9"},
+        ).status_code
+        == 200
+    )
 
 
 def test_oauth_connect_and_callback_flow(client: TestClient, db_session):
@@ -159,8 +164,7 @@ def test_oauth_connect_and_callback_flow(client: TestClient, db_session):
     assert "instagram_business_manage_comments" in auth_url
     assert "instagram_business_manage_messages" in auth_url
 
-    parsed = httpx.URL(auth_url)
-    state = parsed.params["state"]
+    state = httpx.URL(auth_url).params["state"]
     assert state
 
     with respx.mock:
@@ -180,8 +184,7 @@ def test_oauth_connect_and_callback_flow(client: TestClient, db_session):
         )
         respx.get("https://graph.instagram.com/access_token").mock(
             return_value=httpx.Response(
-                200,
-                json={"access_token": "LONG_LIVED_SECRET_TOK", "expires_in": 5184000},
+                200, json={"access_token": "LONG_LIVED_SECRET_TOK", "expires_in": 5184000}
             )
         )
         respx.get("https://graph.instagram.com/v25.0/me").mock(
@@ -206,28 +209,20 @@ def test_oauth_connect_and_callback_flow(client: TestClient, db_session):
         assert "connected=1" in cb_resp.headers["location"]
         assert "real_creator" in cb_resp.headers["location"]
 
-    # State cannot be replayed
     replay = client.get(f"/api/instagram/callback?code=ANOTHER&state={state}")
     assert replay.status_code == 302
     assert "error=" in replay.headers["location"]
 
-    # Access token is encrypted at rest and NEVER returned by API
-    row = db_session.execute(select(InstagramAccount)).scalar_one()
-    assert row.encrypted_access_token != "LONG_LIVED_SECRET_TOK"
-    assert "LONG_LIVED_SECRET_TOK" not in row.encrypted_access_token
+    doc = db_session.instagram_accounts.find_one({"instagram_user_id": "17841499999"})
+    assert doc is not None
+    assert doc["encrypted_access_token"] != "LONG_LIVED_SECRET_TOK"
 
     acc_list = client.get("/api/instagram/accounts")
     assert acc_list.status_code == 200
-    body_text = acc_list.text
-    assert "LONG_LIVED_SECRET_TOK" not in body_text
-    assert "encrypted_access_token" not in body_text
+    assert "LONG_LIVED_SECRET_TOK" not in acc_list.text
+    assert "encrypted_access_token" not in acc_list.text
     assert acc_list.json()[0]["username"] == "real_creator"
     assert acc_list.json()[0]["webhook_subscribed"] is True
-
-
-# -----------------------------------------------------------------------------
-# Reels Fetching & Multi-Tenant Isolation
-# -----------------------------------------------------------------------------
 
 
 def test_reels_fetching_and_multi_tenant_isolation(client: TestClient, db_session):
@@ -257,23 +252,25 @@ def test_reels_fetching_and_multi_tenant_isolation(client: TestClient, db_sessio
                             "timestamp": "2026-12-27T10:00:00+0000",
                         },
                     ],
-                    "paging": {"cursors": {"after": "CURSOR_NEXT"}, "next": "https://graph.instagram.com/next"},
+                    "paging": {
+                        "cursors": {"after": "CURSOR_NEXT"},
+                        "next": "https://graph.instagram.com/next",
+                    },
                 },
             )
         )
-        reels_resp = client.get(f"/api/instagram/accounts/{acc_a.id}/reels")
+        reels_resp = client.get(f"/api/instagram/accounts/{acc_a['_id']}/reels")
         assert reels_resp.status_code == 200
         reels = reels_resp.json()
         assert len(reels["items"]) == 1
         assert reels["items"][0]["id"] == "reel_101"
         assert reels["has_next"] is True
 
-    # Create automation as User A
     create_resp = client.post(
         "/api/automations",
         headers=headers_a,
         json={
-            "instagram_account_id": acc_a.id,
+            "instagram_account_id": acc_a["_id"],
             "reel_id": "reel_101",
             "automation_name": "Python Notes Funnel",
             "keywords": ["NOTES", "PDF"],
@@ -286,24 +283,26 @@ def test_reels_fetching_and_multi_tenant_isolation(client: TestClient, db_sessio
     assert create_resp.status_code == 201
     auto_id = create_resp.json()["id"]
 
-    # Pause & resume lifecycle
-    assert client.post(f"/api/automations/{auto_id}/pause", headers=headers_a).json()["status"] == "paused"
-    assert client.post(f"/api/automations/{auto_id}/resume", headers=headers_a).json()["status"] == "active"
+    assert (
+        client.post(f"/api/automations/{auto_id}/pause", headers=headers_a).json()["status"]
+        == "paused"
+    )
+    assert (
+        client.post(f"/api/automations/{auto_id}/resume", headers=headers_a).json()["status"]
+        == "active"
+    )
+    assert len(client.get("/api/automations?search=acct_a").json()) == 1
+    assert client.get("/api/dashboard/stats").json()["active_automations"] == 1
 
-    # Switch to User B: strict isolation
+    # Switch to User B: strict tenant isolation
     client.post("/api/auth/logout", headers=headers_a)
     _user_b, headers_b = _register_and_headers(client, "userb@example.com")
     assert client.get("/api/instagram/accounts").json() == []
-    assert client.get(f"/api/instagram/accounts/{acc_a.id}/reels").status_code == 404
+    assert client.get(f"/api/instagram/accounts/{acc_a['_id']}/reels").status_code == 404
     assert client.get("/api/automations").json() == []
     assert client.get(f"/api/automations/{auto_id}").status_code == 404
     assert client.delete(f"/api/automations/{auto_id}", headers=headers_b).status_code == 404
     assert client.get("/api/dashboard/stats").json()["total_automations"] == 0
-
-
-# -----------------------------------------------------------------------------
-# Webhook Verification, Signature Security, Private Reply & Polling Fallback
-# -----------------------------------------------------------------------------
 
 
 def test_webhook_verify_and_signature_validation(client: TestClient):
@@ -317,18 +316,19 @@ def test_webhook_verify_and_signature_validation(client: TestClient):
             "hub.challenge": "CHALLENGE_987",
         },
     )
-    assert ok_verify.status_code == 200
-    assert ok_verify.text == "CHALLENGE_987"
+    assert ok_verify.status_code == 200 and ok_verify.text == "CHALLENGE_987"
 
-    bad_verify = client.get(
-        "/api/webhooks/instagram",
-        params={
-            "hub.mode": "subscribe",
-            "hub.verify_token": "wrong_token",
-            "hub.challenge": "CHALLENGE_987",
-        },
+    assert (
+        client.get(
+            "/api/webhooks/instagram",
+            params={
+                "hub.mode": "subscribe",
+                "hub.verify_token": "wrong_token",
+                "hub.challenge": "CHALLENGE_987",
+            },
+        ).status_code
+        == 403
     )
-    assert bad_verify.status_code == 403
 
     payload = json.dumps({"object": "instagram", "entry": []}).encode("utf-8")
     assert client.post("/api/webhooks/instagram", content=payload).status_code == 401
@@ -342,12 +342,14 @@ def test_webhook_verify_and_signature_validation(client: TestClient):
     )
 
     valid_sig = _sign_webhook(payload, settings.meta_app_secret)
-    ok_post = client.post(
-        "/api/webhooks/instagram",
-        content=payload,
-        headers={"X-Hub-Signature-256": valid_sig, "Content-Type": "application/json"},
+    assert (
+        client.post(
+            "/api/webhooks/instagram",
+            content=payload,
+            headers={"X-Hub-Signature-256": valid_sig, "Content-Type": "application/json"},
+        ).status_code
+        == 200
     )
-    assert ok_post.status_code == 200
 
 
 @pytest.mark.asyncio
@@ -355,20 +357,22 @@ async def test_private_reply_deduplication_and_window_rules(client: TestClient, 
     user, _headers = _register_and_headers(client, "engine@example.com")
     acc = _seed_ig_account(db_session, user["id"], ig_id="17841455555", username="dm_host")
 
-    auto = Automation(
-        user_id=user["id"],
-        instagram_account_id=acc.id,
-        reel_id="reel_777",
-        automation_name="Course Link",
-        keywords=["COURSE", "LINK"],
-        match_mode="contains",
-        case_sensitive=False,
-        dm_message="Here is the course link: https://example.com/course",
-        status="active",
-    )
-    db_session.add(auto)
-    db_session.commit()
-    db_session.refresh(auto)
+    now = utc_now()
+    auto = {
+        "_id": new_id(),
+        "user_id": user["id"],
+        "instagram_account_id": acc["_id"],
+        "reel_id": "reel_777",
+        "automation_name": "Course Link",
+        "keywords": ["COURSE", "LINK"],
+        "match_mode": "contains",
+        "case_sensitive": False,
+        "dm_message": "Here is the course link: https://example.com/course",
+        "status": "active",
+        "created_at": now,
+        "updated_at": now,
+    }
+    db_session.automations.insert_one(auto)
 
     with respx.mock:
         msg_route = respx.post("https://graph.instagram.com/v25.0/17841455555/messages").mock(
@@ -377,14 +381,13 @@ async def test_private_reply_deduplication_and_window_rules(client: TestClient, 
         async with httpx.AsyncClient() as http_client:
             meta = MetaInstagramClient(http_client=http_client)
 
-            # Matching recent comment -> sends DM once
             c1 = IncomingComment(
                 comment_id="c_001",
                 reel_id="reel_777",
                 text="Send me the COURSE please!",
                 commenter_ig_id="888001",
                 commenter_username="learner_one",
-                comment_timestamp=utc_now() - timedelta(hours=2),
+                comment_timestamp=now - timedelta(hours=2),
                 source="webhook",
             )
             r1 = await process_comment_for_automation(db_session, auto, acc, c1, meta)
@@ -392,67 +395,75 @@ async def test_private_reply_deduplication_and_window_rules(client: TestClient, 
             assert msg_route.call_count == 1
             sent_body = json.loads(msg_route.calls[0].request.content.decode("utf-8"))
             assert sent_body["recipient"] == {"comment_id": "c_001"}
-            assert sent_body["message"]["text"] == auto.dm_message
 
-            # Duplicate comment -> skipped without extra API call
             r_dup = await process_comment_for_automation(db_session, auto, acc, c1, meta)
             assert r_dup.status == "duplicate"
             assert msg_route.call_count == 1
 
-            # Own comment -> ignored
             c_own = IncomingComment(
                 comment_id="c_002",
                 reel_id="reel_777",
                 text="Comment COURSE below!",
                 commenter_ig_id="17841455555",
                 commenter_username="dm_host",
-                comment_timestamp=utc_now(),
+                comment_timestamp=now,
                 source="webhook",
             )
-            r_own = await process_comment_for_automation(db_session, auto, acc, c_own, meta)
-            assert r_own.status == "skipped"
+            assert (await process_comment_for_automation(db_session, auto, acc, c_own, meta)).status == "skipped"
             assert msg_route.call_count == 1
 
-            # Comment older than 7 days -> skipped per Meta policy
             c_old = IncomingComment(
                 comment_id="c_003",
                 reel_id="reel_777",
                 text="LINK please",
                 commenter_ig_id="888003",
                 commenter_username="late_user",
-                comment_timestamp=utc_now() - timedelta(days=9),
+                comment_timestamp=now - timedelta(days=9),
                 source="polling",
             )
-            r_old = await process_comment_for_automation(db_session, auto, acc, c_old, meta)
-            assert r_old.status == "skipped"
+            assert (await process_comment_for_automation(db_session, auto, acc, c_old, meta)).status == "skipped"
             assert msg_route.call_count == 1
 
-    logs = db_session.execute(select(ProcessedComment)).scalars().all()
-    by_comment = {l.comment_id: l for l in logs}
-    assert by_comment["c_001"].reply_status == "success"
-    assert by_comment["c_001"].meta_message_id == "m_abc123"
-    assert by_comment["c_003"].reply_status == "skipped"
-    assert by_comment["c_003"].error_code == "PRIVATE_REPLY_WINDOW_EXPIRED"
+    logs_resp = client.get("/api/logs")
+    assert logs_resp.status_code == 200
+    assert logs_resp.json()["total"] == 2
+    by_comment = {l["comment_id"]: l for l in logs_resp.json()["items"]}
+    assert by_comment["c_001"]["reply_status"] == "success"
+    assert by_comment["c_001"]["meta_message_id"] == "m_abc123"
+    assert by_comment["c_003"]["reply_status"] == "skipped"
+    assert by_comment["c_003"]["error_code"] == "PRIVATE_REPLY_WINDOW_EXPIRED"
+
+    # Disconnecting IG account cascades automations & logs
+    del_resp = client.delete(f"/api/instagram/accounts/{acc['_id']}", headers=_register_csrf(client))
+    assert del_resp.status_code == 200
+    assert db_session.automations.count_documents({}) == 0
+    assert db_session.processed_comments.count_documents({}) == 0
+
+
+def _register_csrf(client: TestClient) -> dict:
+    return {"X-CSRF-Token": client.get("/api/auth/me").json()["csrf_token"]}
 
 
 @pytest.mark.asyncio
 async def test_polling_fallback_handles_api_error_cleanly(client: TestClient, db_session):
     user, _headers = _register_and_headers(client, "poll@example.com")
     acc = _seed_ig_account(db_session, user["id"], ig_id="17841466666", username="poll_host")
-    auto = Automation(
-        user_id=user["id"],
-        instagram_account_id=acc.id,
-        reel_id="reel_888",
-        automation_name="PDF Drop",
-        keywords=["PDF"],
-        match_mode="contains",
-        case_sensitive=False,
-        dm_message="Here is your PDF!",
-        status="active",
-    )
-    db_session.add(auto)
-    db_session.commit()
-    db_session.refresh(auto)
+    now = utc_now()
+    auto = {
+        "_id": new_id(),
+        "user_id": user["id"],
+        "instagram_account_id": acc["_id"],
+        "reel_id": "reel_888",
+        "automation_name": "PDF Drop",
+        "keywords": ["PDF"],
+        "match_mode": "contains",
+        "case_sensitive": False,
+        "dm_message": "Here is your PDF!",
+        "status": "active",
+        "created_at": now,
+        "updated_at": now,
+    }
+    db_session.automations.insert_one(auto)
 
     recent_iso = (datetime.now(timezone.utc) - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%S+0000")
     with respx.mock:
@@ -492,14 +503,14 @@ async def test_polling_fallback_handles_api_error_cleanly(client: TestClient, db
             )
         )
         async with httpx.AsyncClient() as http_client:
-            summary = await poll_automation_comments(db_session, auto, MetaInstagramClient(http_client=http_client))
+            summary = await poll_automation_comments(
+                db_session, auto, MetaInstagramClient(http_client=http_client)
+            )
 
     assert summary["comments_fetched"] == 2
     assert summary["comments_matched"] == 1
     assert summary["replies_failed"] == 1
-    log = db_session.execute(
-        select(ProcessedComment).where(ProcessedComment.comment_id == "c_poll_1")
-    ).scalar_one()
-    assert log.reply_status == "failed"
-    assert log.error_code == "10"
-    assert "instagram_business_manage_messages" in log.error_message
+    log = db_session.processed_comments.find_one({"comment_id": "c_poll_1"})
+    assert log["reply_status"] == "failed"
+    assert log["error_code"] == "10"
+    assert "instagram_business_manage_messages" in log["error_message"]

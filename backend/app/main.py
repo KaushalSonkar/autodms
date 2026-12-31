@@ -1,4 +1,4 @@
-"""FastAPI application entrypoint for ReplyFlow Instagram Comment-to-DM SaaS."""
+"""FastAPI application entrypoint for ReplyFlow Instagram Comment-to-DM SaaS (MongoDB Atlas)."""
 
 import asyncio
 import logging
@@ -13,6 +13,7 @@ from app.api.automations import router as automations_router
 from app.api.dashboard import router as dashboard_router
 from app.api.instagram import router as instagram_router
 from app.core.config import get_settings
+from app.core.database import close_db, init_db
 from app.core.rate_limit import RateLimitMiddleware
 from app.services.background_workers import polling_worker_loop, token_refresh_worker_loop
 from app.webhooks.instagram import router as webhooks_router
@@ -28,6 +29,9 @@ logger = logging.getLogger(__name__)
 async def lifespan(_app: FastAPI):
     settings = get_settings()
     settings.validate_runtime_secrets()
+
+    if settings.environment != "test":
+        init_db()
 
     stop_event = asyncio.Event()
     tasks: list[asyncio.Task] = []
@@ -45,16 +49,18 @@ async def lifespan(_app: FastAPI):
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        if settings.environment != "test":
+            close_db()
 
 
 def create_app() -> FastAPI:
     settings = get_settings()
     app = FastAPI(
         title="ReplyFlow API — Instagram Comment-to-DM SaaS",
-        version="1.0.0",
+        version="2.0.0",
         description=(
-            "Multi-user FastAPI backend for official Meta Instagram OAuth, Reels fetching, "
-            "webhook & polling comment detection, and Private Replies API automation."
+            "Multi-user FastAPI + MongoDB Atlas backend for official Meta Instagram OAuth, "
+            "Reels fetching, webhook & polling comment detection, and Private Replies API automation."
         ),
         lifespan=lifespan,
     )
@@ -89,7 +95,7 @@ def create_app() -> FastAPI:
     @app.get("/health", tags=["Health"])
     @app.get("/api/health", tags=["Health"])
     def health():
-        return {"status": "ok", "service": "replyflow-api"}
+        return {"status": "ok", "service": "replyflow-api", "database": "mongodb"}
 
     app.include_router(auth_router)
     app.include_router(instagram_router)

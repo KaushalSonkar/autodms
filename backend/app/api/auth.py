@@ -1,10 +1,11 @@
-"""Authentication and user account endpoints."""
+"""Authentication and user account endpoints (MongoDB Atlas)."""
 
 from datetime import timedelta
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from sqlalchemy import delete, func, select
-from sqlalchemy.orm import Session
+from pymongo.database import Database
+from pymongo.errors import DuplicateKeyError
 
 from app.core.config import get_settings
 from app.core.database import get_db
@@ -18,7 +19,7 @@ from app.core.security import (
     utc_now,
     verify_password,
 )
-from app.models.entities import PasswordResetToken, User, UserSession
+from app.models.entities import new_id
 from app.schemas.api import (
     AuthResponse,
     ChangePasswordRequest,
@@ -35,32 +36,42 @@ from app.services.email_service import send_password_reset_email
 router = APIRouter(prefix="/api/auth", tags=["Authentication"])
 
 
+def _serialize_user(doc: dict[str, Any]) -> UserResponse:
+    return UserResponse(
+        id=str(doc["_id"]),
+        email=doc["email"],
+        full_name=doc.get("full_name") or "",
+        created_at=doc["created_at"],
+    )
+
+
 @router.post("/register", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
 def register(
     payload: RegisterRequest,
     request: Request,
     response: Response,
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> AuthResponse:
     email = payload.email.strip().lower()
-    existing = db.execute(select(User.id).where(func.lower(User.email) == email)).first()
-    if existing:
+    now = utc_now()
+    user_doc: dict[str, Any] = {
+        "_id": new_id(),
+        "email": email,
+        "full_name": payload.full_name.strip(),
+        "password_hash": hash_password(payload.password),
+        "created_at": now,
+        "updated_at": now,
+    }
+    try:
+        db.users.insert_one(user_doc)
+    except DuplicateKeyError:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="An account with this email address already exists.",
         )
 
-    user = User(
-        email=email,
-        full_name=payload.full_name.strip(),
-        password_hash=hash_password(payload.password),
-    )
-    db.add(user)
-    db.commit()
-    db.refresh(user)
-
-    session = create_user_session(db, user, request, response)
-    return AuthResponse(user=UserResponse.model_validate(user), csrf_token=session.csrf_token)
+    session = create_user_session(db, user_doc, request, response)
+    return AuthResponse(user=_serialize_user(user_doc), csrf_token=session["csrf_token"])
 
 
 @router.post("/login", response_model=AuthResponse)
@@ -68,32 +79,33 @@ def login(
     payload: LoginRequest,
     request: Request,
     response: Response,
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> AuthResponse:
     email = payload.email.strip().lower()
-    user = db.execute(select(User).where(func.lower(User.email) == email)).scalar_one_or_none()
-    if not user or not verify_password(payload.password, user.password_hash):
+    user = db.users.find_one({"email": email})
+    if not user or not verify_password(payload.password, user["password_hash"]):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password.",
         )
 
-    if password_needs_rehash(user.password_hash):
-        user.password_hash = hash_password(payload.password)
-        db.commit()
+    if password_needs_rehash(user["password_hash"]):
+        db.users.update_one(
+            {"_id": user["_id"]},
+            {"$set": {"password_hash": hash_password(payload.password), "updated_at": utc_now()}},
+        )
 
     session = create_user_session(db, user, request, response)
-    return AuthResponse(user=UserResponse.model_validate(user), csrf_token=session.csrf_token)
+    return AuthResponse(user=_serialize_user(user), csrf_token=session["csrf_token"])
 
 
 @router.post("/logout", response_model=MessageResponse)
 def logout(
     response: Response,
     auth: AuthContext = Depends(get_current_auth),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> MessageResponse:
-    db.delete(auth.session)
-    db.commit()
+    db.user_sessions.delete_one({"_id": auth.session["_id"]})
     clear_auth_cookies(response)
     return MessageResponse(message="Logged out successfully.")
 
@@ -101,8 +113,8 @@ def logout(
 @router.get("/me", response_model=AuthResponse)
 def me(auth: AuthContext = Depends(get_current_auth)) -> AuthResponse:
     return AuthResponse(
-        user=UserResponse.model_validate(auth.user),
-        csrf_token=auth.session.csrf_token,
+        user=_serialize_user(auth.user),
+        csrf_token=auth.session["csrf_token"],
     )
 
 
@@ -110,45 +122,49 @@ def me(auth: AuthContext = Depends(get_current_auth)) -> AuthResponse:
 def update_profile(
     payload: UpdateProfileRequest,
     auth: AuthContext = Depends(get_current_auth),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> UserResponse:
-    auth.user.full_name = payload.full_name.strip()
-    db.commit()
-    db.refresh(auth.user)
-    return UserResponse.model_validate(auth.user)
+    full_name = payload.full_name.strip()
+    now = utc_now()
+    db.users.update_one(
+        {"_id": auth.user["_id"]},
+        {"$set": {"full_name": full_name, "updated_at": now}},
+    )
+    auth.user["full_name"] = full_name
+    auth.user["updated_at"] = now
+    return _serialize_user(auth.user)
 
 
 @router.post("/change-password", response_model=MessageResponse)
 def change_password(
     payload: ChangePasswordRequest,
     auth: AuthContext = Depends(get_current_auth),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> MessageResponse:
-    if not verify_password(payload.current_password, auth.user.password_hash):
+    if not verify_password(payload.current_password, auth.user["password_hash"]):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Current password is incorrect.",
         )
-    auth.user.password_hash = hash_password(payload.new_password)
-    # Revoke all other sessions for security
-    db.execute(
-        delete(UserSession).where(
-            UserSession.user_id == auth.user.id,
-            UserSession.id != auth.session.id,
-        )
+    db.users.update_one(
+        {"_id": auth.user["_id"]},
+        {"$set": {"password_hash": hash_password(payload.new_password), "updated_at": utc_now()}},
     )
-    db.commit()
+    # Revoke all other active sessions
+    db.user_sessions.delete_many(
+        {"user_id": auth.user["_id"], "_id": {"$ne": auth.session["_id"]}}
+    )
     return MessageResponse(message="Password updated successfully.")
 
 
 @router.post("/forgot-password", response_model=MessageResponse)
 def forgot_password(
     payload: ForgotPasswordRequest,
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> MessageResponse:
     settings = get_settings()
     email = payload.email.strip().lower()
-    user = db.execute(select(User).where(func.lower(User.email) == email)).scalar_one_or_none()
+    user = db.users.find_one({"email": email}, {"_id": 1, "email": 1})
 
     # Always return identical neutral response to prevent account enumeration
     neutral_msg = (
@@ -158,19 +174,22 @@ def forgot_password(
         return MessageResponse(message=neutral_msg)
 
     raw_token = generate_opaque_token(32)
-    reset_record = PasswordResetToken(
-        user_id=user.id,
-        token_hash=hash_token(raw_token),
-        expires_at=utc_now() + timedelta(minutes=settings.password_reset_ttl_minutes),
+    now = utc_now()
+    db.password_reset_tokens.insert_one(
+        {
+            "_id": new_id(),
+            "user_id": user["_id"],
+            "token_hash": hash_token(raw_token),
+            "expires_at": now + timedelta(minutes=settings.password_reset_ttl_minutes),
+            "used_at": None,
+            "created_at": now,
+        }
     )
-    db.add(reset_record)
-    db.commit()
 
     reset_url = f"{settings.frontend_url.rstrip('/')}/reset-password?token={raw_token}"
     try:
-        send_password_reset_email(user.email, reset_url)
+        send_password_reset_email(user["email"], reset_url)
     except Exception:
-        # Avoid leaking SMTP state or user existence
         pass
 
     return MessageResponse(message=neutral_msg)
@@ -180,34 +199,46 @@ def forgot_password(
 def reset_password(
     payload: ResetPasswordRequest,
     response: Response,
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> MessageResponse:
     token_hash = hash_token(payload.token)
-    reset_record = db.execute(
-        select(PasswordResetToken).where(PasswordResetToken.token_hash == token_hash)
-    ).scalar_one_or_none()
+    now = utc_now()
+    reset_record = db.password_reset_tokens.find_one({"token_hash": token_hash})
 
     if (
         not reset_record
-        or reset_record.used_at is not None
-        or ensure_utc(reset_record.expires_at) <= utc_now()
+        or reset_record.get("used_at") is not None
+        or ensure_utc(reset_record.get("expires_at")) <= now
     ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="This password reset link is invalid or has expired.",
         )
 
-    user = db.get(User, reset_record.user_id)
+    user = db.users.find_one({"_id": reset_record["user_id"]})
     if not user:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="This password reset link is invalid or has expired.",
         )
 
-    user.password_hash = hash_password(payload.new_password)
-    reset_record.used_at = utc_now()
-    # Revoke all active sessions after password reset
-    db.execute(delete(UserSession).where(UserSession.user_id == user.id))
-    db.commit()
+    # Mark token single-use atomically to prevent concurrent replay
+    updated = db.password_reset_tokens.update_one(
+        {"_id": reset_record["_id"], "used_at": None},
+        {"$set": {"used_at": now}},
+    )
+    if updated.modified_count != 1:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This password reset link is invalid or has expired.",
+        )
+
+    db.users.update_one(
+        {"_id": user["_id"]},
+        {"$set": {"password_hash": hash_password(payload.new_password), "updated_at": now}},
+    )
+    db.user_sessions.delete_many({"user_id": user["_id"]})
     clear_auth_cookies(response)
-    return MessageResponse(message="Password reset successfully. Please sign in with your new password.")
+    return MessageResponse(
+        message="Password reset successfully. Please sign in with your new password."
+    )

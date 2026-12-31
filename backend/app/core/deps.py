@@ -1,11 +1,12 @@
-"""Auth & CSRF FastAPI dependencies enforcing strict multi-tenant isolation."""
+"""Auth & CSRF FastAPI dependencies enforcing strict multi-tenant isolation on MongoDB."""
 
+import uuid
 from dataclasses import dataclass
 from datetime import timedelta
+from typing import Any
 
 from fastapi import Depends, HTTPException, Request, Response, status
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from pymongo.database import Database
 
 from app.core.config import get_settings
 from app.core.database import get_db
@@ -16,45 +17,47 @@ from app.core.security import (
     hash_token,
     utc_now,
 )
-from app.models.entities import User, UserSession
 
 UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 
 @dataclass
 class AuthContext:
-    user: User
-    session: UserSession
+    user: dict[str, Any]
+    session: dict[str, Any]
 
 
 def create_user_session(
-    db: Session,
-    user: User,
+    db: Database,
+    user: dict[str, Any],
     request: Request,
     response: Response,
-) -> UserSession:
+) -> dict[str, Any]:
     settings = get_settings()
     raw_session = generate_opaque_token(32)
     csrf_token = generate_opaque_token(24)
-    expires_at = utc_now() + timedelta(hours=settings.session_ttl_hours)
+    now = utc_now()
+    expires_at = now + timedelta(hours=settings.session_ttl_hours)
 
     user_agent = (request.headers.get("user-agent") or "")[:512] or None
     forwarded = request.headers.get("x-forwarded-for")
-    ip_addr = forwarded.split(",")[0].strip()[:64] if forwarded else (
-        request.client.host[:64] if request.client else None
+    ip_addr = (
+        forwarded.split(",")[0].strip()[:64]
+        if forwarded
+        else (request.client.host[:64] if request.client else None)
     )
 
-    session = UserSession(
-        user_id=user.id,
-        token_hash=hash_token(raw_session),
-        csrf_token=csrf_token,
-        user_agent=user_agent,
-        ip_address=ip_addr,
-        expires_at=expires_at,
-    )
-    db.add(session)
-    db.commit()
-    db.refresh(session)
+    session_doc: dict[str, Any] = {
+        "_id": str(uuid.uuid4()),
+        "user_id": user["_id"],
+        "token_hash": hash_token(raw_session),
+        "csrf_token": csrf_token,
+        "user_agent": user_agent,
+        "ip_address": ip_addr,
+        "expires_at": expires_at,
+        "created_at": now,
+    }
+    db.user_sessions.insert_one(session_doc)
 
     max_age = settings.session_ttl_hours * 3600
     response.set_cookie(
@@ -66,7 +69,6 @@ def create_user_session(
         samesite=settings.cookie_samesite,
         path="/",
     )
-    # Non-HttpOnly CSRF cookie paired with X-CSRF-Token header check
     response.set_cookie(
         key=settings.csrf_cookie_name,
         value=csrf_token,
@@ -76,7 +78,7 @@ def create_user_session(
         samesite=settings.cookie_samesite,
         path="/",
     )
-    return session
+    return session_doc
 
 
 def clear_auth_cookies(response: Response) -> None:
@@ -87,7 +89,7 @@ def clear_auth_cookies(response: Response) -> None:
 
 def get_optional_auth_context(
     request: Request,
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> AuthContext | None:
     settings = get_settings()
     raw_token = request.cookies.get(settings.session_cookie_name)
@@ -95,20 +97,17 @@ def get_optional_auth_context(
         return None
 
     token_hash = hash_token(raw_token)
-    stmt = select(UserSession).where(UserSession.token_hash == token_hash)
-    session = db.execute(stmt).scalar_one_or_none()
+    session = db.user_sessions.find_one({"token_hash": token_hash})
     if not session:
         return None
 
-    if ensure_utc(session.expires_at) <= utc_now():
-        db.delete(session)
-        db.commit()
+    if ensure_utc(session.get("expires_at")) <= utc_now():
+        db.user_sessions.delete_one({"_id": session["_id"]})
         return None
 
-    user = db.get(User, session.user_id)
+    user = db.users.find_one({"_id": session["user_id"]})
     if not user:
-        db.delete(session)
-        db.commit()
+        db.user_sessions.delete_one({"_id": session["_id"]})
         return None
 
     return AuthContext(user=user, session=session)
@@ -116,7 +115,7 @@ def get_optional_auth_context(
 
 def get_current_auth(
     request: Request,
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> AuthContext:
     ctx = get_optional_auth_context(request, db)
     if not ctx:
@@ -125,10 +124,9 @@ def get_current_auth(
             detail="Authentication required.",
         )
 
-    # CSRF protection for state-changing requests authenticated by cookies
     if request.method in UNSAFE_METHODS:
         csrf_header = request.headers.get("x-csrf-token") or ""
-        if not csrf_header or not constant_time_equals(csrf_header, ctx.session.csrf_token):
+        if not csrf_header or not constant_time_equals(csrf_header, ctx.session["csrf_token"]):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Invalid or missing CSRF token.",
@@ -137,5 +135,5 @@ def get_current_auth(
     return ctx
 
 
-def get_current_user(auth: AuthContext = Depends(get_current_auth)) -> User:
+def get_current_user(auth: AuthContext = Depends(get_current_auth)) -> dict[str, Any]:
     return auth.user

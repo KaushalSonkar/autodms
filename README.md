@@ -15,19 +15,21 @@ instagram-auto-dm/
 │       ├── app/                # Landing, Auth, Legal, Protected Dashboard pages
 │       ├── components/         # Providers (Theme, Toast, Auth), UI primitives
 │       └── lib/                # Typed API client (cookie + CSRF), shared TS types
-├── backend/                    # Python 3.13, FastAPI, SQLAlchemy 2.0, Alembic, PostgreSQL
+├── backend/                    # Python 3.13, FastAPI, PyMongo, MongoDB Atlas
 │   ├── app/
 │   │   ├── api/                # auth, instagram, automations, dashboard & logs routers
-│   │   ├── core/               # config, database, security (Argon2id + Fernet), CSRF, rate limit
-│   │   ├── models/             # PostgreSQL ORM models (users, sessions, accounts, automations, logs)
+│   │   ├── core/               # config, MongoDB client/indexes, security (Argon2id + Fernet), CSRF, rate limit
+│   │   ├── models/             # MongoDB collection constants & ID helpers
 │   │   ├── schemas/            # Pydantic v2 request/response schemas
 │   │   ├── services/           # Meta API client, keyword matcher, automation engine, workers, email
 │   │   └── webhooks/           # Verified Meta Instagram webhook endpoint
-│   ├── alembic/                # Database migrations (0001_initial_schema)
-│   ├── tests/                  # Pytest suite with respx mocking outbound Meta HTTP calls
+│   ├── tests/                  # Pytest suite with mongomock + respx mocking Meta HTTP calls
 │   ├── Dockerfile
-│   └── Procfile                # Heroku deployment configuration
-├── docker-compose.yml          # PostgreSQL 17 + FastAPI backend + Next.js frontend
+│   └── Procfile                # Standalone backend deployment configuration
+├── Dockerfile                  # Single-service Railway Dockerfile (Next.js + FastAPI combined)
+├── start.sh                    # Container supervisor starting FastAPI + Next.js
+├── railway.json                # Railway single-app config (healthcheck: /api/health)
+├── docker-compose.yml          # Local MongoDB 7 + single combined app container
 ├── .env.example
 └── README.md
 ```
@@ -164,16 +166,20 @@ docker compose up --build
 
 ---
 
-## Railway Deployment (Single-App Recommended!)
+## Railway Deployment (Single-App with MongoDB Atlas!)
 
-Deploy **both Next.js frontend and FastAPI backend in ONE Railway app** with one HTTPS domain (`Dockerfile` + `start.sh` + `railway.json` at the repo root), plus one PostgreSQL database.
+Deploy **both Next.js frontend and FastAPI backend in ONE Railway app** backed by **MongoDB Atlas**.
 
-1. In [Railway](https://railway.com), create a **New Project**:
-   - **Add PostgreSQL:** `+ New` → `Database` → `Add PostgreSQL`.
+1. **MongoDB Atlas Setup:**
+   - Rotate/set a strong database user password (do not put `>` typos before `@`).
+   - Under **Network Access**, add `0.0.0.0/0` so Railway containers can connect.
+   - Copy your connection string (`mongodb://...` or `mongodb+srv://...`).
+2. In [Railway](https://railway.com), create a **New Project**:
    - **Add App service:** `+ New` → `GitHub Repo` → select `KaushalSonkar/autodms` (**leave Root Directory empty / `/`**).
    - **Settings → Networking → Generate Domain** (gives you `https://<your-app>.up.railway.app`).
-2. Add these **Variables** on the App service (Railway automatically derives `FRONTEND_URL`, `CORS_ORIGINS`, and `META_REDIRECT_URI` from `RAILWAY_PUBLIC_DOMAIN`!):
-   - `DATABASE_URL` = `${{Postgres.DATABASE_URL}}`
+3. Add these **Variables** on the App service (Railway automatically derives `FRONTEND_URL`, `CORS_ORIGINS`, and `META_REDIRECT_URI` from `RAILWAY_PUBLIC_DOMAIN`!):
+   - `MONGODB_URL` = *(your MongoDB Atlas URI — **never commit it to Git**)*
+   - `MONGODB_DB_NAME` = `replyflow`
    - `ENVIRONMENT` = `production`
    - `COOKIE_SECURE` = `true`
    - `SECRET_KEY` = *(32+ char random string)*
@@ -181,13 +187,13 @@ Deploy **both Next.js frontend and FastAPI backend in ONE Railway app** with one
    - `META_WEBHOOK_VERIFY_TOKEN` = *(any strong random string)*
    - `META_GRAPH_API_VERSION` = `v25.0`
    - `META_APP_ID` / `META_APP_SECRET` *(add once your Meta App is created, then redeploy)*
-3. Use these single-domain HTTPS URLs in Meta Developer App:
+4. Use these single-domain HTTPS URLs in Meta Developer App:
    - **OAuth Redirect URI:** `https://<your-app>.up.railway.app/api/instagram/callback`
    - **Webhook Callback URL:** `https://<your-app>.up.railway.app/api/webhooks/instagram`
    - **Privacy Policy URL:** `https://<your-app>.up.railway.app/privacy`
    - **Terms URL:** `https://<your-app>.up.railway.app/terms`
 
-*(Alternatively, you can still deploy `backend/` and `frontend/` as two separate Railway services using `backend/railway.json` and `frontend/railway.json` — set `BACKEND_URL` on the frontend service before building.)*
+*(Unique, lookup, and TTL indexes are created automatically on startup by `init_db()` — no manual migration commands needed.)*
 
 ---
 

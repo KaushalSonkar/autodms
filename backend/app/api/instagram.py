@@ -1,14 +1,14 @@
-"""Official Meta Instagram OAuth, account management, and Reels media fetching endpoints."""
+"""Official Meta Instagram OAuth, account management, and Reels media fetching endpoints (MongoDB)."""
 
 import logging
 from datetime import timedelta
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import RedirectResponse
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from pymongo import DESCENDING
+from pymongo.database import Database
 
 from app.core.config import get_settings
 from app.core.database import get_db
@@ -21,7 +21,7 @@ from app.core.security import (
     hash_token,
     utc_now,
 )
-from app.models.entities import Automation, InstagramAccount, OAuthState
+from app.models.entities import new_id
 from app.schemas.api import (
     InstagramAccountResponse,
     MessageResponse,
@@ -52,22 +52,22 @@ def _compute_token_status(expires_at) -> str:
     return "valid"
 
 
-def _serialize_account(account: InstagramAccount, automation_count: int = 0) -> InstagramAccountResponse:
+def _serialize_account(account: dict[str, Any], automation_count: int = 0) -> InstagramAccountResponse:
     return InstagramAccountResponse(
-        id=account.id,
-        instagram_user_id=account.instagram_user_id,
-        username=account.username,
-        name=account.name,
-        account_type=account.account_type,
-        profile_picture_url=account.profile_picture_url,
-        token_expires_at=account.token_expires_at,
-        token_refreshed_at=account.token_refreshed_at,
-        granted_scopes=account.granted_scopes,
-        webhook_subscribed=account.webhook_subscribed,
-        webhook_subscribed_at=account.webhook_subscribed_at,
-        webhook_last_error=account.webhook_last_error,
-        connected_at=account.connected_at,
-        token_status=_compute_token_status(account.token_expires_at),
+        id=str(account["_id"]),
+        instagram_user_id=account["instagram_user_id"],
+        username=account["username"],
+        name=account.get("name"),
+        account_type=account.get("account_type"),
+        profile_picture_url=account.get("profile_picture_url"),
+        token_expires_at=account.get("token_expires_at"),
+        token_refreshed_at=account.get("token_refreshed_at"),
+        granted_scopes=account.get("granted_scopes"),
+        webhook_subscribed=bool(account.get("webhook_subscribed", False)),
+        webhook_subscribed_at=account.get("webhook_subscribed_at"),
+        webhook_last_error=account.get("webhook_last_error"),
+        connected_at=account["connected_at"],
+        token_status=_compute_token_status(account.get("token_expires_at")),
         automation_count=automation_count,
     )
 
@@ -82,7 +82,7 @@ def _safe_redirect_path(path: Optional[str]) -> str:
 def get_connect_url(
     redirect_after: str = Query(default="/dashboard/accounts"),
     auth: AuthContext = Depends(get_current_auth),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> OAuthUrlResponse:
     """Create a single-use OAuth state and return Meta's official Instagram authorization URL."""
     settings = get_settings()
@@ -91,19 +91,23 @@ def get_connect_url(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=(
                 "Meta Instagram OAuth is not configured on this server. "
-                "Set META_APP_ID, META_APP_SECRET, and META_REDIRECT_URI in your .env file."
+                "Set META_APP_ID, META_APP_SECRET, and META_REDIRECT_URI in your environment."
             ),
         )
 
     raw_state = generate_opaque_token(32)
-    oauth_state = OAuthState(
-        user_id=auth.user.id,
-        state_hash=hash_token(raw_state),
-        redirect_after=_safe_redirect_path(redirect_after),
-        expires_at=utc_now() + timedelta(minutes=settings.oauth_state_ttl_minutes),
+    now = utc_now()
+    db.oauth_states.insert_one(
+        {
+            "_id": new_id(),
+            "user_id": auth.user["_id"],
+            "state_hash": hash_token(raw_state),
+            "redirect_after": _safe_redirect_path(redirect_after),
+            "expires_at": now + timedelta(minutes=settings.oauth_state_ttl_minutes),
+            "consumed_at": None,
+            "created_at": now,
+        }
     )
-    db.add(oauth_state)
-    db.commit()
 
     authorization_url = build_authorization_url(state=raw_state)
     return OAuthUrlResponse(authorization_url=authorization_url)
@@ -117,7 +121,7 @@ async def oauth_callback(
     error: Optional[str] = Query(default=None),
     error_reason: Optional[str] = Query(default=None),
     error_description: Optional[str] = Query(default=None),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ):
     """Handle Meta OAuth callback server-side, encrypt tokens, subscribe webhooks, redirect UI."""
     settings = get_settings()
@@ -137,26 +141,30 @@ async def oauth_callback(
         return _error_redirect("Meta Instagram OAuth is not configured on this server.")
 
     state_hash = hash_token(state)
-    oauth_state = db.execute(
-        select(OAuthState).where(OAuthState.state_hash == state_hash)
-    ).scalar_one_or_none()
+    now = utc_now()
+    oauth_state = db.oauth_states.find_one({"state_hash": state_hash})
 
     if (
         not oauth_state
-        or oauth_state.consumed_at is not None
-        or ensure_utc(oauth_state.expires_at) <= utc_now()
+        or oauth_state.get("consumed_at") is not None
+        or ensure_utc(oauth_state.get("expires_at")) <= now
     ):
         return _error_redirect("OAuth session expired or invalid. Please try connecting again.")
 
-    # Verify browser session matches the user who initiated OAuth (prevents login CSRF)
     auth_ctx = get_optional_auth_context(request, db)
-    if not auth_ctx or auth_ctx.user.id != oauth_state.user_id:
-        return _error_redirect("Your session does not match this OAuth request. Please sign in and retry.")
+    if not auth_ctx or auth_ctx.user["_id"] != oauth_state["user_id"]:
+        return _error_redirect(
+            "Your session does not match this OAuth request. Please sign in and retry."
+        )
 
-    target_url = f"{settings.frontend_url.rstrip('/')}{_safe_redirect_path(oauth_state.redirect_after)}"
-    # Mark state single-use immediately before making outbound token exchange calls
-    oauth_state.consumed_at = utc_now()
-    db.commit()
+    target_url = f"{settings.frontend_url.rstrip('/')}{_safe_redirect_path(oauth_state.get('redirect_after'))}"
+    # Mark state single-use atomically before outbound token exchange
+    consumed = db.oauth_states.update_one(
+        {"_id": oauth_state["_id"], "consumed_at": None},
+        {"$set": {"consumed_at": now}},
+    )
+    if consumed.modified_count != 1:
+        return _error_redirect("OAuth session was already used. Please try connecting again.")
 
     meta_client = MetaInstagramClient()
     try:
@@ -168,16 +176,12 @@ async def oauth_callback(
         return _error_redirect(exc.message, target=target_url)
     except Exception:
         logger.exception("Unexpected error during Instagram OAuth exchange.")
-        return _error_redirect("Unexpected error connecting Instagram. Please try again.", target=target_url)
-
-    # Check if IG account is already connected to a different SaaS user
-    existing = db.execute(
-        select(InstagramAccount).where(
-            InstagramAccount.instagram_user_id == profile.instagram_user_id
+        return _error_redirect(
+            "Unexpected error connecting Instagram. Please try again.", target=target_url
         )
-    ).scalar_one_or_none()
 
-    if existing and existing.user_id != oauth_state.user_id:
+    existing = db.instagram_accounts.find_one({"instagram_user_id": profile.instagram_user_id})
+    if existing and existing["user_id"] != oauth_state["user_id"]:
         return _error_redirect(
             "This Instagram account is already connected to another workspace. "
             "Disconnect it there first before reconnecting.",
@@ -192,7 +196,6 @@ async def oauth_callback(
     )
     encrypted_token = encrypt_secret(long_tok.access_token)
 
-    # Attempt automatic webhook subscription for comments & messages
     webhook_subscribed = False
     webhook_error: Optional[str] = None
     try:
@@ -210,41 +213,35 @@ async def oauth_callback(
             webhook_error,
         )
 
-    if existing:
-        existing.app_scoped_id = profile.app_scoped_id or short_tok.user_id
-        existing.username = profile.username
-        existing.name = profile.name
-        existing.account_type = profile.account_type
-        existing.profile_picture_url = profile.profile_picture_url
-        existing.encrypted_access_token = encrypted_token
-        existing.token_expires_at = expires_at
-        existing.token_refreshed_at = now
-        existing.granted_scopes = short_tok.permissions or ",".join(settings.meta_oauth_scopes)
-        existing.webhook_subscribed = webhook_subscribed
-        existing.webhook_subscribed_at = now if webhook_subscribed else None
-        existing.webhook_last_error = webhook_error
-        account = existing
-    else:
-        account = InstagramAccount(
-            user_id=oauth_state.user_id,
-            instagram_user_id=profile.instagram_user_id,
-            app_scoped_id=profile.app_scoped_id or short_tok.user_id,
-            username=profile.username,
-            name=profile.name,
-            account_type=profile.account_type,
-            profile_picture_url=profile.profile_picture_url,
-            encrypted_access_token=encrypted_token,
-            token_expires_at=expires_at,
-            token_refreshed_at=now,
-            granted_scopes=short_tok.permissions or ",".join(settings.meta_oauth_scopes),
-            webhook_subscribed=webhook_subscribed,
-            webhook_subscribed_at=now if webhook_subscribed else None,
-            webhook_last_error=webhook_error,
-            connected_at=now,
-        )
-        db.add(account)
+    fields_update = {
+        "app_scoped_id": profile.app_scoped_id or short_tok.user_id,
+        "username": profile.username,
+        "name": profile.name,
+        "account_type": profile.account_type,
+        "profile_picture_url": profile.profile_picture_url,
+        "encrypted_access_token": encrypted_token,
+        "token_expires_at": expires_at,
+        "token_refreshed_at": now,
+        "granted_scopes": short_tok.permissions or ",".join(settings.meta_oauth_scopes),
+        "webhook_subscribed": webhook_subscribed,
+        "webhook_subscribed_at": now if webhook_subscribed else None,
+        "webhook_last_error": webhook_error,
+        "updated_at": now,
+    }
 
-    db.commit()
+    if existing:
+        db.instagram_accounts.update_one({"_id": existing["_id"]}, {"$set": fields_update})
+    else:
+        db.instagram_accounts.insert_one(
+            {
+                "_id": new_id(),
+                "user_id": oauth_state["user_id"],
+                "instagram_user_id": profile.instagram_user_id,
+                "connected_at": now,
+                **fields_update,
+            }
+        )
+
     params = {"connected": "1", "username": profile.username}
     if webhook_error:
         params["webhook_warning"] = "Connected, but webhook subscription needs attention."
@@ -254,41 +251,35 @@ async def oauth_callback(
 @router.get("/accounts", response_model=list[InstagramAccountResponse])
 def list_accounts(
     auth: AuthContext = Depends(get_current_auth),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> list[InstagramAccountResponse]:
-    accounts = db.execute(
-        select(InstagramAccount)
-        .where(InstagramAccount.user_id == auth.user.id)
-        .order_by(InstagramAccount.connected_at.desc())
-    ).scalars().all()
-
-    counts_rows = db.execute(
-        select(Automation.instagram_account_id, func.count(Automation.id))
-        .where(Automation.user_id == auth.user.id)
-        .group_by(Automation.instagram_account_id)
-    ).all()
-    counts = {row[0]: int(row[1]) for row in counts_rows}
-
-    return [_serialize_account(acc, counts.get(acc.id, 0)) for acc in accounts]
+    accounts = list(
+        db.instagram_accounts.find({"user_id": auth.user["_id"]}).sort("connected_at", DESCENDING)
+    )
+    counts_cursor = db.automations.aggregate(
+        [
+            {"$match": {"user_id": auth.user["_id"]}},
+            {"$group": {"_id": "$instagram_account_id", "count": {"$sum": 1}}},
+        ]
+    )
+    counts = {str(row["_id"]): int(row["count"]) for row in counts_cursor}
+    return [_serialize_account(acc, counts.get(str(acc["_id"]), 0)) for acc in accounts]
 
 
 @router.post("/accounts/{account_id}/refresh-token", response_model=InstagramAccountResponse)
 async def refresh_account_token(
     account_id: str,
     auth: AuthContext = Depends(get_current_auth),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> InstagramAccountResponse:
-    account = db.execute(
-        select(InstagramAccount).where(
-            InstagramAccount.id == account_id,
-            InstagramAccount.user_id == auth.user.id,
-        )
-    ).scalar_one_or_none()
+    account = db.instagram_accounts.find_one({"_id": account_id, "user_id": auth.user["_id"]})
     if not account:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Instagram account not found.")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Instagram account not found."
+        )
 
     try:
-        current_token = decrypt_secret(account.encrypted_access_token)
+        current_token = decrypt_secret(account["encrypted_access_token"])
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
@@ -297,23 +288,27 @@ async def refresh_account_token(
         refreshed = await meta_client.refresh_long_lived_token(current_token)
         profile = await meta_client.get_profile(refreshed.access_token)
     except MetaAPIError as exc:
-        raise HTTPException(status_code=exc.status_code if 400 <= exc.status_code < 500 else 502, detail=exc.message)
+        raise HTTPException(
+            status_code=exc.status_code if 400 <= exc.status_code < 500 else 502,
+            detail=exc.message,
+        )
 
     now = utc_now()
-    account.encrypted_access_token = encrypt_secret(refreshed.access_token)
-    account.token_refreshed_at = now
+    updates: dict[str, Any] = {
+        "encrypted_access_token": encrypt_secret(refreshed.access_token),
+        "token_refreshed_at": now,
+        "username": profile.username,
+        "name": profile.name,
+        "profile_picture_url": profile.profile_picture_url,
+        "account_type": profile.account_type,
+        "updated_at": now,
+    }
     if refreshed.expires_in:
-        account.token_expires_at = now + timedelta(seconds=refreshed.expires_in)
-    account.username = profile.username
-    account.name = profile.name
-    account.profile_picture_url = profile.profile_picture_url
-    account.account_type = profile.account_type
-    db.commit()
-    db.refresh(account)
+        updates["token_expires_at"] = now + timedelta(seconds=refreshed.expires_in)
 
-    count = db.execute(
-        select(func.count(Automation.id)).where(Automation.instagram_account_id == account.id)
-    ).scalar_one()
+    db.instagram_accounts.update_one({"_id": account["_id"]}, {"$set": updates})
+    account.update(updates)
+    count = db.automations.count_documents({"instagram_account_id": account["_id"]})
     return _serialize_account(account, int(count))
 
 
@@ -321,39 +316,45 @@ async def refresh_account_token(
 async def subscribe_account_webhooks(
     account_id: str,
     auth: AuthContext = Depends(get_current_auth),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> InstagramAccountResponse:
-    account = db.execute(
-        select(InstagramAccount).where(
-            InstagramAccount.id == account_id,
-            InstagramAccount.user_id == auth.user.id,
-        )
-    ).scalar_one_or_none()
+    account = db.instagram_accounts.find_one({"_id": account_id, "user_id": auth.user["_id"]})
     if not account:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Instagram account not found.")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Instagram account not found."
+        )
 
     try:
-        token = decrypt_secret(account.encrypted_access_token)
+        token = decrypt_secret(account["encrypted_access_token"])
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
     meta_client = MetaInstagramClient()
+    now = utc_now()
     try:
-        await meta_client.subscribe_webhooks(token, account.instagram_user_id)
-        account.webhook_subscribed = True
-        account.webhook_subscribed_at = utc_now()
-        account.webhook_last_error = None
-        db.commit()
+        await meta_client.subscribe_webhooks(token, account["instagram_user_id"])
+        updates = {
+            "webhook_subscribed": True,
+            "webhook_subscribed_at": now,
+            "webhook_last_error": None,
+            "updated_at": now,
+        }
+        db.instagram_accounts.update_one({"_id": account["_id"]}, {"$set": updates})
+        account.update(updates)
     except MetaAPIError as exc:
-        account.webhook_subscribed = False
-        account.webhook_last_error = exc.message[:500]
-        db.commit()
+        db.instagram_accounts.update_one(
+            {"_id": account["_id"]},
+            {
+                "$set": {
+                    "webhook_subscribed": False,
+                    "webhook_last_error": exc.message[:500],
+                    "updated_at": now,
+                }
+            },
+        )
         raise HTTPException(status_code=502, detail=exc.message)
 
-    db.refresh(account)
-    count = db.execute(
-        select(func.count(Automation.id)).where(Automation.instagram_account_id == account.id)
-    ).scalar_one()
+    count = db.automations.count_documents({"instagram_account_id": account["_id"]})
     return _serialize_account(account, int(count))
 
 
@@ -361,20 +362,23 @@ async def subscribe_account_webhooks(
 def disconnect_account(
     account_id: str,
     auth: AuthContext = Depends(get_current_auth),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> MessageResponse:
-    account = db.execute(
-        select(InstagramAccount).where(
-            InstagramAccount.id == account_id,
-            InstagramAccount.user_id == auth.user.id,
-        )
-    ).scalar_one_or_none()
+    account = db.instagram_accounts.find_one({"_id": account_id, "user_id": auth.user["_id"]})
     if not account:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Instagram account not found.")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Instagram account not found."
+        )
 
-    username = account.username
-    db.delete(account)
-    db.commit()
+    username = account["username"]
+    # Explicit cascade delete for MongoDB
+    db.processed_comments.delete_many(
+        {"instagram_account_id": account["_id"], "user_id": auth.user["_id"]}
+    )
+    db.automations.delete_many(
+        {"instagram_account_id": account["_id"], "user_id": auth.user["_id"]}
+    )
+    db.instagram_accounts.delete_one({"_id": account["_id"], "user_id": auth.user["_id"]})
     return MessageResponse(
         message=f"Disconnected @{username} and removed its encrypted access token and automations."
     )
@@ -389,26 +393,24 @@ async def list_account_reels(
     search: Optional[str] = Query(default=None, max_length=120),
     include_all_media: bool = Query(default=False),
     auth: AuthContext = Depends(get_current_auth),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> ReelsPageResponse:
     """Fetch real authenticated account media/Reels from Meta Graph API with pagination."""
-    account = db.execute(
-        select(InstagramAccount).where(
-            InstagramAccount.id == account_id,
-            InstagramAccount.user_id == auth.user.id,
-        )
-    ).scalar_one_or_none()
+    account = db.instagram_accounts.find_one({"_id": account_id, "user_id": auth.user["_id"]})
     if not account:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Instagram account not found.")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Instagram account not found."
+        )
 
-    if account.token_expires_at and ensure_utc(account.token_expires_at) <= utc_now():
+    expires_at = ensure_utc(account.get("token_expires_at"))
+    if expires_at and expires_at <= utc_now():
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Instagram access token has expired. Please reconnect your account.",
         )
 
     try:
-        access_token = decrypt_secret(account.encrypted_access_token)
+        access_token = decrypt_secret(account["encrypted_access_token"])
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
@@ -416,7 +418,7 @@ async def list_account_reels(
     try:
         payload = await meta_client.list_media(
             access_token=access_token,
-            ig_user_id=account.instagram_user_id,
+            ig_user_id=account["instagram_user_id"],
             limit=limit,
             after=after,
             before=before,
@@ -438,11 +440,9 @@ async def list_account_reels(
 
         caption = m.get("caption") or ""
         item_id = str(m.get("id") or "")
-        if search_q:
-            if search_q not in caption.casefold() and search_q not in item_id.casefold():
-                continue
+        if search_q and search_q not in caption.casefold() and search_q not in item_id.casefold():
+            continue
 
-        # Prefer thumbnail_url for Reels/Videos; fall back to media_url for image media
         thumb = m.get("thumbnail_url") or (m.get("media_url") if media_type == "IMAGE" else None)
         items.append(
             ReelItem(
@@ -468,7 +468,7 @@ async def list_account_reels(
         next_cursor=cursors.get("after") if has_next else None,
         previous_cursor=cursors.get("before"),
         has_next=has_next,
-        account_id=account.id,
-        instagram_user_id=account.instagram_user_id,
+        account_id=str(account["_id"]),
+        instagram_user_id=account["instagram_user_id"],
         total_fetched=len(items),
     )

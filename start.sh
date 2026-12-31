@@ -4,11 +4,8 @@ set -eu
 PUBLIC_PORT="${PORT:-3000}"
 INTERNAL_API_PORT=8000
 
-echo "[replyflow] Running Alembic database migrations..."
+echo "[replyflow] Starting FastAPI backend (MongoDB Atlas) on 127.0.0.1:${INTERNAL_API_PORT}..."
 cd /app/backend
-alembic upgrade head
-
-echo "[replyflow] Starting FastAPI backend on 127.0.0.1:${INTERNAL_API_PORT}..."
 uvicorn app.main:app --host 127.0.0.1 --port "${INTERNAL_API_PORT}" --proxy-headers --forwarded-allow-ips='*' &
 API_PID=$!
 
@@ -21,10 +18,10 @@ cleanup() {
 }
 trap cleanup TERM INT
 
-# Wait for FastAPI health check before exposing Next.js proxy
+# Wait for FastAPI health check (also verifies MongoDB Atlas ping + index creation)
 echo "[replyflow] Waiting for FastAPI health check..."
 READY=0
-for i in $(seq 1 40); do
+for i in $(seq 1 50); do
   if ! kill -0 "${API_PID}" 2>/dev/null; then
     echo "[replyflow] ERROR: FastAPI exited prematurely."
     exit 1

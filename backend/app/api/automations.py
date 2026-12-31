@@ -1,14 +1,16 @@
-"""Comment-to-DM automation CRUD, lifecycle controls, and manual polling sync."""
+"""Comment-to-DM automation CRUD, lifecycle controls, and manual polling sync (MongoDB)."""
 
-from typing import Optional
+import re
+from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import case, func, or_, select
-from sqlalchemy.orm import Session
+from pymongo import DESCENDING
+from pymongo.database import Database
 
 from app.core.database import get_db
 from app.core.deps import AuthContext, get_current_auth
-from app.models.entities import Automation, InstagramAccount, ProcessedComment
+from app.core.security import utc_now
+from app.models.entities import new_id
 from app.schemas.api import (
     AutomationCreateRequest,
     AutomationResponse,
@@ -22,66 +24,75 @@ from app.services.meta_instagram import MetaInstagramClient
 router = APIRouter(prefix="/api/automations", tags=["Automations"])
 
 
-def _get_owned_automation(db: Session, user_id: str, automation_id: str) -> tuple[Automation, InstagramAccount]:
-    row = db.execute(
-        select(Automation, InstagramAccount)
-        .join(InstagramAccount, Automation.instagram_account_id == InstagramAccount.id)
-        .where(Automation.id == automation_id, Automation.user_id == user_id)
-    ).first()
-    if not row:
+def _get_owned_automation(
+    db: Database, user_id: str, automation_id: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    automation = db.automations.find_one({"_id": automation_id, "user_id": user_id})
+    if not automation:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Automation not found.")
-    return row[0], row[1]
+    account = db.instagram_accounts.find_one(
+        {"_id": automation["instagram_account_id"], "user_id": user_id}
+    )
+    if not account:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Connected Instagram account not found."
+        )
+    return automation, account
 
 
 def _serialize_automation(
-    automation: Automation,
-    account: InstagramAccount,
+    automation: dict[str, Any],
+    account: dict[str, Any],
     metrics: tuple[int, int, int] = (0, 0, 0),
 ) -> AutomationResponse:
     detected, sent, failed = metrics
     return AutomationResponse(
-        id=automation.id,
-        instagram_account_id=automation.instagram_account_id,
-        instagram_username=account.username,
-        instagram_user_id=account.instagram_user_id,
-        reel_id=automation.reel_id,
-        reel_caption=automation.reel_caption,
-        reel_thumbnail_url=automation.reel_thumbnail_url,
-        reel_permalink=automation.reel_permalink,
-        reel_media_type=automation.reel_media_type,
-        reel_published_at=automation.reel_published_at,
-        automation_name=automation.automation_name,
-        keywords=list(automation.keywords or []),
-        match_mode=automation.match_mode,
-        case_sensitive=automation.case_sensitive,
-        dm_message=automation.dm_message,
-        status=automation.status,
-        last_polled_at=automation.last_polled_at,
-        last_poll_error=automation.last_poll_error,
+        id=str(automation["_id"]),
+        instagram_account_id=str(automation["instagram_account_id"]),
+        instagram_username=account["username"],
+        instagram_user_id=account["instagram_user_id"],
+        reel_id=automation["reel_id"],
+        reel_caption=automation.get("reel_caption"),
+        reel_thumbnail_url=automation.get("reel_thumbnail_url"),
+        reel_permalink=automation.get("reel_permalink"),
+        reel_media_type=automation.get("reel_media_type"),
+        reel_published_at=automation.get("reel_published_at"),
+        automation_name=automation["automation_name"],
+        keywords=list(automation.get("keywords") or []),
+        match_mode=automation.get("match_mode", "contains"),
+        case_sensitive=bool(automation.get("case_sensitive", False)),
+        dm_message=automation["dm_message"],
+        status=automation.get("status", "draft"),
+        last_polled_at=automation.get("last_polled_at"),
+        last_poll_error=automation.get("last_poll_error"),
         comments_detected=detected,
         replies_sent=sent,
         replies_failed=failed,
-        created_at=automation.created_at,
-        updated_at=automation.updated_at,
+        created_at=automation["created_at"],
+        updated_at=automation["updated_at"],
     )
 
 
-def _fetch_automation_metrics(db: Session, automation_ids: list[str]) -> dict[str, tuple[int, int, int]]:
+def _fetch_automation_metrics(
+    db: Database, automation_ids: list[str]
+) -> dict[str, tuple[int, int, int]]:
     if not automation_ids:
         return {}
-    rows = db.execute(
-        select(
-            ProcessedComment.automation_id,
-            func.count(ProcessedComment.id),
-            func.sum(case((ProcessedComment.reply_status == "success", 1), else_=0)),
-            func.sum(case((ProcessedComment.reply_status == "failed", 1), else_=0)),
-        )
-        .where(ProcessedComment.automation_id.in_(automation_ids))
-        .group_by(ProcessedComment.automation_id)
-    ).all()
+    pipeline = [
+        {"$match": {"automation_id": {"$in": automation_ids}}},
+        {
+            "$group": {
+                "_id": "$automation_id",
+                "detected": {"$sum": 1},
+                "sent": {"$sum": {"$cond": [{"$eq": ["$reply_status", "success"]}, 1, 0]}},
+                "failed": {"$sum": {"$cond": [{"$eq": ["$reply_status", "failed"]}, 1, 0]}},
+            }
+        },
+    ]
+    rows = db.processed_comments.aggregate(pipeline)
     return {
-        row[0]: (int(row[1] or 0), int(row[2] or 0), int(row[3] or 0))
-        for row in rows
+        str(r["_id"]): (int(r.get("detected", 0)), int(r.get("sent", 0)), int(r.get("failed", 0)))
+        for r in rows
     }
 
 
@@ -91,83 +102,100 @@ def list_automations(
     status_filter: Optional[str] = Query(default=None, alias="status"),
     account_id: Optional[str] = Query(default=None),
     auth: AuthContext = Depends(get_current_auth),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> list[AutomationResponse]:
-    stmt = (
-        select(Automation, InstagramAccount)
-        .join(InstagramAccount, Automation.instagram_account_id == InstagramAccount.id)
-        .where(Automation.user_id == auth.user.id)
-    )
+    user_id = auth.user["_id"]
+    query: dict[str, Any] = {"user_id": user_id}
     if status_filter and status_filter in {"draft", "active", "paused"}:
-        stmt = stmt.where(Automation.status == status_filter)
+        query["status"] = status_filter
     if account_id:
-        stmt = stmt.where(Automation.instagram_account_id == account_id)
-    if search and search.strip():
-        pattern = f"%{search.strip()}%"
-        stmt = stmt.where(
-            or_(
-                Automation.automation_name.ilike(pattern),
-                Automation.reel_id.ilike(pattern),
-                InstagramAccount.username.ilike(pattern),
-                Automation.reel_caption.ilike(pattern),
-            )
-        )
+        query["instagram_account_id"] = account_id
 
-    stmt = stmt.order_by(Automation.created_at.desc())
-    rows = db.execute(stmt).all()
-    metrics = _fetch_automation_metrics(db, [r[0].id for r in rows])
-    return [_serialize_automation(a, acc, metrics.get(a.id, (0, 0, 0))) for a, acc in rows]
+    accounts = {
+        str(acc["_id"]): acc
+        for acc in db.instagram_accounts.find({"user_id": user_id})
+    }
+
+    if search and search.strip():
+        pattern = re.escape(search.strip())
+        regex = {"$regex": pattern, "$options": "i"}
+        matching_acc_ids = [
+            acc_id
+            for acc_id, acc in accounts.items()
+            if search.strip().casefold() in acc.get("username", "").casefold()
+        ]
+        or_clauses: list[dict[str, Any]] = [
+            {"automation_name": regex},
+            {"reel_id": regex},
+            {"reel_caption": regex},
+        ]
+        if matching_acc_ids:
+            or_clauses.append({"instagram_account_id": {"$in": matching_acc_ids}})
+        query["$or"] = or_clauses
+
+    docs = list(db.automations.find(query).sort("created_at", DESCENDING))
+    metrics = _fetch_automation_metrics(db, [str(d["_id"]) for d in docs])
+
+    result: list[AutomationResponse] = []
+    for d in docs:
+        acc = accounts.get(str(d["instagram_account_id"]))
+        if not acc:
+            continue
+        result.append(_serialize_automation(d, acc, metrics.get(str(d["_id"]), (0, 0, 0))))
+    return result
 
 
 @router.post("", response_model=AutomationResponse, status_code=status.HTTP_201_CREATED)
 def create_automation(
     payload: AutomationCreateRequest,
     auth: AuthContext = Depends(get_current_auth),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> AutomationResponse:
-    account = db.execute(
-        select(InstagramAccount).where(
-            InstagramAccount.id == payload.instagram_account_id,
-            InstagramAccount.user_id == auth.user.id,
-        )
-    ).scalar_one_or_none()
+    user_id = auth.user["_id"]
+    account = db.instagram_accounts.find_one(
+        {"_id": payload.instagram_account_id, "user_id": user_id}
+    )
     if not account:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Selected Instagram account was not found in your workspace.",
         )
 
-    automation = Automation(
-        user_id=auth.user.id,
-        instagram_account_id=account.id,
-        reel_id=payload.reel_id.strip(),
-        reel_caption=payload.reel_caption,
-        reel_thumbnail_url=payload.reel_thumbnail_url,
-        reel_permalink=payload.reel_permalink,
-        reel_media_type=payload.reel_media_type,
-        reel_published_at=payload.reel_published_at,
-        automation_name=payload.automation_name,
-        keywords=payload.keywords,
-        match_mode=payload.match_mode,
-        case_sensitive=payload.case_sensitive,
-        dm_message=payload.dm_message,
-        status=payload.status,
-    )
-    db.add(automation)
-    db.commit()
-    db.refresh(automation)
-    return _serialize_automation(automation, account)
+    now = utc_now()
+    doc: dict[str, Any] = {
+        "_id": new_id(),
+        "user_id": user_id,
+        "instagram_account_id": account["_id"],
+        "reel_id": payload.reel_id.strip(),
+        "reel_caption": payload.reel_caption,
+        "reel_thumbnail_url": payload.reel_thumbnail_url,
+        "reel_permalink": payload.reel_permalink,
+        "reel_media_type": payload.reel_media_type,
+        "reel_published_at": payload.reel_published_at,
+        "automation_name": payload.automation_name,
+        "keywords": payload.keywords,
+        "match_mode": payload.match_mode,
+        "case_sensitive": payload.case_sensitive,
+        "dm_message": payload.dm_message,
+        "status": payload.status,
+        "last_polled_at": None,
+        "last_poll_error": None,
+        "created_at": now,
+        "updated_at": now,
+    }
+    db.automations.insert_one(doc)
+    return _serialize_automation(doc, account)
 
 
 @router.get("/{automation_id}", response_model=AutomationResponse)
 def get_automation(
     automation_id: str,
     auth: AuthContext = Depends(get_current_auth),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> AutomationResponse:
-    automation, account = _get_owned_automation(db, auth.user.id, automation_id)
-    metrics = _fetch_automation_metrics(db, [automation.id])
-    return _serialize_automation(automation, account, metrics.get(automation.id, (0, 0, 0)))
+    automation, account = _get_owned_automation(db, auth.user["_id"], automation_id)
+    metrics = _fetch_automation_metrics(db, [str(automation["_id"])])
+    return _serialize_automation(automation, account, metrics.get(str(automation["_id"]), (0, 0, 0)))
 
 
 @router.patch("/{automation_id}", response_model=AutomationResponse)
@@ -175,78 +203,88 @@ def update_automation(
     automation_id: str,
     payload: AutomationUpdateRequest,
     auth: AuthContext = Depends(get_current_auth),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> AutomationResponse:
-    automation, account = _get_owned_automation(db, auth.user.id, automation_id)
+    automation, account = _get_owned_automation(db, auth.user["_id"], automation_id)
     update_data = payload.model_dump(exclude_unset=True)
-    for field_name, val in update_data.items():
+    for field_name, val in list(update_data.items()):
         if field_name in {"automation_name", "dm_message", "reel_id"} and isinstance(val, str):
             val = val.strip()
             if not val:
                 raise HTTPException(status_code=400, detail=f"{field_name} cannot be blank.")
-        setattr(automation, field_name, val)
-    db.commit()
-    db.refresh(automation)
-    metrics = _fetch_automation_metrics(db, [automation.id])
-    return _serialize_automation(automation, account, metrics.get(automation.id, (0, 0, 0)))
+            update_data[field_name] = val
+    update_data["updated_at"] = utc_now()
+    db.automations.update_one({"_id": automation["_id"]}, {"$set": update_data})
+    automation.update(update_data)
+    metrics = _fetch_automation_metrics(db, [str(automation["_id"])])
+    return _serialize_automation(automation, account, metrics.get(str(automation["_id"]), (0, 0, 0)))
 
 
 @router.post("/{automation_id}/start", response_model=AutomationResponse)
 def start_automation(
     automation_id: str,
     auth: AuthContext = Depends(get_current_auth),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> AutomationResponse:
-    automation, account = _get_owned_automation(db, auth.user.id, automation_id)
-    automation.status = "active"
-    db.commit()
-    db.refresh(automation)
-    metrics = _fetch_automation_metrics(db, [automation.id])
-    return _serialize_automation(automation, account, metrics.get(automation.id, (0, 0, 0)))
+    automation, account = _get_owned_automation(db, auth.user["_id"], automation_id)
+    now = utc_now()
+    db.automations.update_one(
+        {"_id": automation["_id"]}, {"$set": {"status": "active", "updated_at": now}}
+    )
+    automation["status"] = "active"
+    automation["updated_at"] = now
+    metrics = _fetch_automation_metrics(db, [str(automation["_id"])])
+    return _serialize_automation(automation, account, metrics.get(str(automation["_id"]), (0, 0, 0)))
 
 
 @router.post("/{automation_id}/pause", response_model=AutomationResponse)
 def pause_automation(
     automation_id: str,
     auth: AuthContext = Depends(get_current_auth),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> AutomationResponse:
-    automation, account = _get_owned_automation(db, auth.user.id, automation_id)
-    automation.status = "paused"
-    db.commit()
-    db.refresh(automation)
-    metrics = _fetch_automation_metrics(db, [automation.id])
-    return _serialize_automation(automation, account, metrics.get(automation.id, (0, 0, 0)))
+    automation, account = _get_owned_automation(db, auth.user["_id"], automation_id)
+    now = utc_now()
+    db.automations.update_one(
+        {"_id": automation["_id"]}, {"$set": {"status": "paused", "updated_at": now}}
+    )
+    automation["status"] = "paused"
+    automation["updated_at"] = now
+    metrics = _fetch_automation_metrics(db, [str(automation["_id"])])
+    return _serialize_automation(automation, account, metrics.get(str(automation["_id"]), (0, 0, 0)))
 
 
 @router.post("/{automation_id}/resume", response_model=AutomationResponse)
 def resume_automation(
     automation_id: str,
     auth: AuthContext = Depends(get_current_auth),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> AutomationResponse:
-    automation, account = _get_owned_automation(db, auth.user.id, automation_id)
-    if automation.status == "draft":
+    automation, account = _get_owned_automation(db, auth.user["_id"], automation_id)
+    if automation.get("status") == "draft":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Draft automations must be started before they can be resumed.",
         )
-    automation.status = "active"
-    db.commit()
-    db.refresh(automation)
-    metrics = _fetch_automation_metrics(db, [automation.id])
-    return _serialize_automation(automation, account, metrics.get(automation.id, (0, 0, 0)))
+    now = utc_now()
+    db.automations.update_one(
+        {"_id": automation["_id"]}, {"$set": {"status": "active", "updated_at": now}}
+    )
+    automation["status"] = "active"
+    automation["updated_at"] = now
+    metrics = _fetch_automation_metrics(db, [str(automation["_id"])])
+    return _serialize_automation(automation, account, metrics.get(str(automation["_id"]), (0, 0, 0)))
 
 
 @router.post("/{automation_id}/poll", response_model=PollSyncResult)
 async def poll_now(
     automation_id: str,
     auth: AuthContext = Depends(get_current_auth),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> PollSyncResult:
     """Manually trigger compliant comment polling via Meta Graph API for an active automation."""
-    automation, _account = _get_owned_automation(db, auth.user.id, automation_id)
-    if automation.status != "active":
+    automation, _account = _get_owned_automation(db, auth.user["_id"], automation_id)
+    if automation.get("status") != "active":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Start or resume the automation before syncing comments.",
@@ -259,9 +297,11 @@ async def poll_now(
 def delete_automation(
     automation_id: str,
     auth: AuthContext = Depends(get_current_auth),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> MessageResponse:
-    automation, _account = _get_owned_automation(db, auth.user.id, automation_id)
-    db.delete(automation)
-    db.commit()
+    automation, _account = _get_owned_automation(db, auth.user["_id"], automation_id)
+    db.processed_comments.delete_many(
+        {"automation_id": automation["_id"], "user_id": auth.user["_id"]}
+    )
+    db.automations.delete_one({"_id": automation["_id"], "user_id": auth.user["_id"]})
     return MessageResponse(message="Automation deleted.")

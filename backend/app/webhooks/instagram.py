@@ -1,4 +1,4 @@
-"""Official Meta Instagram Webhook receiver with X-Hub-Signature-256 verification."""
+"""Official Meta Instagram Webhook receiver with X-Hub-Signature-256 verification (MongoDB)."""
 
 import json
 import logging
@@ -7,7 +7,7 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request, s
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 from app.core.config import get_settings
-from app.core.database import SessionLocal
+from app.core.database import get_database
 from app.core.security import constant_time_equals, verify_meta_webhook_signature
 from app.services.automation_engine import process_webhook_comment_event
 from app.services.meta_instagram import MetaInstagramClient
@@ -39,18 +39,15 @@ def verify_instagram_webhook(
 
 
 async def _handle_webhook_events(events: list[tuple[str, dict]]) -> None:
-    db = SessionLocal()
+    db = get_database()
     meta_client = MetaInstagramClient()
-    try:
-        for entry_ig_id, comment_value in events:
-            try:
-                await process_webhook_comment_event(db, entry_ig_id, comment_value, meta_client)
-            except Exception:
-                logger.exception(
-                    "Error processing Instagram webhook comment for entry_id=%s", entry_ig_id
-                )
-    finally:
-        db.close()
+    for entry_ig_id, comment_value in events:
+        try:
+            await process_webhook_comment_event(db, entry_ig_id, comment_value, meta_client)
+        except Exception:
+            logger.exception(
+                "Error processing Instagram webhook comment for entry_id=%s", entry_ig_id
+            )
 
 
 @router.post("/instagram")
@@ -96,7 +93,6 @@ async def receive_instagram_webhook(
                 comment_events.append((entry_ig_id, change["value"]))
 
     if comment_events:
-        # Acknowledge Meta promptly with 200 OK to prevent duplicate retries
         background_tasks.add_task(_handle_webhook_events, comment_events)
 
     return JSONResponse({"status": "received", "queued_events": len(comment_events)}, status_code=200)

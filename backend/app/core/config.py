@@ -22,8 +22,11 @@ class Settings(BaseSettings):
     environment: Literal["development", "staging", "production", "test"] = "development"
     debug: bool = False
 
-    # Database
-    database_url: str = "sqlite:///./instadms_dev.db"
+    # MongoDB Atlas connection string (never hardcoded; set via env)
+    mongodb_url: str = ""
+    mongodb_db_name: str = "replyflow"
+    # Optional fallback aliases supported automatically via model_post_init
+    mongo_url: str = ""
 
     # Security keys (never hardcoded; must be set via env in production)
     secret_key: str = ""
@@ -77,18 +80,6 @@ class Settings(BaseSettings):
     smtp_from_email: str = ""
     smtp_use_tls: bool = True
 
-    @field_validator("database_url", mode="before")
-    @classmethod
-    def normalize_database_url(cls, value: str) -> str:
-        """Normalize Heroku-style postgres:// URLs to SQLAlchemy psycopg v3 format."""
-        if not value:
-            return value
-        if value.startswith("postgres://"):
-            return "postgresql+psycopg://" + value[len("postgres://") :]
-        if value.startswith("postgresql://") and "+psycopg" not in value:
-            return "postgresql+psycopg://" + value[len("postgresql://") :]
-        return value
-
     @field_validator("meta_graph_api_version", mode="before")
     @classmethod
     def normalize_api_version(cls, value: str) -> str:
@@ -98,7 +89,10 @@ class Settings(BaseSettings):
         return v
 
     def model_post_init(self, __context) -> None:
-        """Auto-derive public URLs on Railway single-service deployments when not explicitly set."""
+        """Auto-resolve Railway public URLs and MongoDB URI aliases."""
+        if not self.mongodb_url.strip() and self.mongo_url.strip():
+            self.mongodb_url = self.mongo_url.strip()
+
         railway_domain = os.environ.get("RAILWAY_PUBLIC_DOMAIN", "").strip().strip("/")
         default_base = f"https://{railway_domain}" if railway_domain else "http://localhost:3000"
         if not self.frontend_url.strip():
@@ -141,15 +135,20 @@ class Settings(BaseSettings):
         return f"{self.meta_graph_base_url.rstrip('/')}/{self.meta_graph_api_version}"
 
     def validate_runtime_secrets(self) -> None:
-        """Validate required cryptographic secrets at startup."""
+        """Validate required secrets at startup without logging credential values."""
         if self.environment == "production":
             missing = []
+            if not self.mongodb_url.strip():
+                missing.append("MONGODB_URL (MongoDB Atlas connection string)")
+            elif not (
+                self.mongodb_url.startswith("mongodb://")
+                or self.mongodb_url.startswith("mongodb+srv://")
+            ):
+                missing.append("MONGODB_URL (must start with mongodb:// or mongodb+srv://)")
             if not self.secret_key or len(self.secret_key) < 32:
                 missing.append("SECRET_KEY (min 32 chars)")
             if not self.encryption_key:
                 missing.append("ENCRYPTION_KEY (valid Fernet key)")
-            if self.database_url.startswith("sqlite"):
-                missing.append("DATABASE_URL (PostgreSQL required in production)")
             if missing:
                 raise RuntimeError(
                     "Missing or invalid production environment variables: " + ", ".join(missing)
