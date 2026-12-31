@@ -98,11 +98,10 @@ class Settings(BaseSettings):
         if not self.frontend_url.strip():
             self.frontend_url = default_base
         if not self.cors_origins.strip():
-            self.cors_origins = (
-                default_base
-                if railway_domain
-                else "http://localhost:3000,http://127.0.0.1:3000"
-            )
+            if self.frontend_url.startswith("https://") or railway_domain:
+                self.cors_origins = self.frontend_url.rstrip("/")
+            else:
+                self.cors_origins = "http://localhost:3000,http://127.0.0.1:3000"
         if not self.meta_redirect_uri.strip():
             self.meta_redirect_uri = f"{self.frontend_url.rstrip('/')}/api/instagram/callback"
 

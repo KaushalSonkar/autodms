@@ -197,38 +197,37 @@ Deploy **both Next.js frontend and FastAPI backend in ONE Railway app** backed b
 
 ---
 
-## Heroku Deployment
+## Heroku Deployment (Single-Dyno Container + MongoDB Atlas)
 
-Deploy backend (FastAPI + Heroku Postgres) and frontend (Next.js) as two Heroku apps (or host frontend on Vercel with `BACKEND_URL` pointing to your Heroku backend):
+Deploy **both Next.js frontend and FastAPI backend in ONE Heroku dyno** using `heroku.yml` + `Dockerfile` + `start.sh` (backed by MongoDB Atlas — no Heroku Postgres add-on needed).
 
-### Backend on Heroku
-```bash
-cd instagram-auto-dm/backend
-heroku create replyflow-api
-heroku addons:create heroku-postgresql:essential-0
-
-# Heroku sets DATABASE_URL automatically (postgres://... is normalized to postgresql+psycopg://... by app/core/config.py)
-heroku config:set \
-  ENVIRONMENT=production \
-  COOKIE_SECURE=true \
-  SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')" \
-  ENCRYPTION_KEY="$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')" \
-  FRONTEND_URL="https://your-frontend.example.com" \
-  CORS_ORIGINS="https://your-frontend.example.com" \
-  META_APP_ID="YOUR_APP_ID" \
-  META_APP_SECRET="YOUR_APP_SECRET" \
-  META_REDIRECT_URI="https://your-frontend.example.com/api/instagram/callback" \
-  META_WEBHOOK_VERIFY_TOKEN="YOUR_VERIFY_TOKEN" \
-  META_GRAPH_API_VERSION="v25.0"
-
-git subtree push --prefix instagram-auto-dm/backend heroku main
-```
-
-`backend/Procfile` automatically runs:
-- `release: alembic upgrade head`
-- `web: uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}`
-
-*(Tip: If deploying the frontend on a different domain from the backend, set `COOKIE_SAMESITE=none`, `COOKIE_SECURE=true`, and use Next.js `BACKEND_URL` rewrite so cookies stay first-party to the frontend domain — recommended!)*
+1. Create a Heroku app (Dashboard or CLI):
+   ```bash
+   heroku create your-replyflow-app
+   heroku stack:set container -a your-replyflow-app
+   ```
+   *(If deploying via Heroku Dashboard → **Deploy → GitHub**, still run `heroku stack:set container -a your-replyflow-app` once so Heroku uses `heroku.yml` and `Dockerfile`!)*
+2. Set **Config Vars** (Settings → Reveal Config Vars, or via CLI):
+   ```bash
+   heroku config:set -a your-replyflow-app \
+     MONGODB_URL="mongodb+srv://<username>:<password>@<cluster>.mongodb.net/replyflow?retryWrites=true&w=majority" \
+     MONGODB_DB_NAME="replyflow" \
+     ENVIRONMENT="production" \
+     COOKIE_SECURE="true" \
+     FRONTEND_URL="https://your-replyflow-app-<hash>.herokuapp.com" \
+     SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')" \
+     ENCRYPTION_KEY="$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')" \
+     META_WEBHOOK_VERIFY_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(24))')" \
+     META_GRAPH_API_VERSION="v25.0"
+   ```
+   *(Add `META_APP_ID` and `META_APP_SECRET` once your Meta Developer App is ready. `CORS_ORIGINS` and `META_REDIRECT_URI` auto-derive from `FRONTEND_URL`!)*
+3. Ensure **MongoDB Atlas → Network Access** allows `0.0.0.0/0` (Heroku dynos use dynamic IPs).
+4. Deploy `KaushalSonkar/autodms` (`main` branch) from **Heroku Dashboard → Deploy → GitHub** (or `git push heroku main`).
+5. Use these single-domain URLs in Meta Developer App:
+   - **OAuth Redirect URI:** `https://<your-heroku-app>.herokuapp.com/api/instagram/callback`
+   - **Webhook Callback URL:** `https://<your-heroku-app>.herokuapp.com/api/webhooks/instagram`
+   - **Privacy Policy URL:** `https://<your-heroku-app>.herokuapp.com/privacy`
+   - **Terms URL:** `https://<your-heroku-app>.herokuapp.com/terms`
 
 ---
 
