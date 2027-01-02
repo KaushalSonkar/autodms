@@ -66,6 +66,7 @@ class MessageResponse(BaseModel):
 class IntegrationStatusResponse(BaseModel):
     meta_configured: bool
     meta_webhook_configured: bool
+    meta_auth_mode: str = "instagram_login"
     meta_graph_api_version: str
     meta_redirect_uri: str
     meta_oauth_scopes: list[str]

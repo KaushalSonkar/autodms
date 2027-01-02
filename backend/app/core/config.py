@@ -32,9 +32,12 @@ class Settings(BaseSettings):
     secret_key: str = ""
     encryption_key: str = ""
 
-    # Meta / Instagram API with Instagram Login
+    # Meta / Instagram API (supports both Unified Login [recommended for new apps]
+    # and legacy Instagram API with Instagram Login)
     meta_app_id: str = ""
     meta_app_secret: str = ""
+    # Set META_CONFIG_ID for "API setup with Unified login" (graph.facebook.com)
+    meta_config_id: str = ""
     meta_redirect_uri: str = ""
     meta_webhook_verify_token: str = ""
     meta_graph_api_version: str = "v25.0"
@@ -42,9 +45,11 @@ class Settings(BaseSettings):
     meta_oauth_authorize_url: str = "https://www.instagram.com/oauth/authorize"
     meta_oauth_token_url: str = "https://api.instagram.com/oauth/access_token"
     meta_graph_base_url: str = "https://graph.instagram.com"
+    meta_fb_oauth_authorize_url: str = "https://www.facebook.com"
+    meta_fb_graph_base_url: str = "https://graph.facebook.com"
     meta_http_timeout_seconds: float = 20.0
 
-    # Minimum required scopes for Instagram API with Instagram Login (post Jan 2025 names)
+    # Minimum required scopes for legacy Instagram API with Instagram Login
     meta_oauth_scopes: tuple[str, ...] = (
         "instagram_business_basic",
         "instagram_business_manage_comments",
@@ -130,8 +135,18 @@ class Settings(BaseSettings):
         return bool(self.smtp_host.strip() and self.smtp_from_email.strip())
 
     @property
+    def is_unified_login(self) -> bool:
+        """True when using Meta's newer Instagram API with Unified Login (config_id)."""
+        return bool(self.meta_config_id.strip())
+
+    @property
+    def active_auth_mode(self) -> str:
+        return "unified_login" if self.is_unified_login else "instagram_login"
+
+    @property
     def graph_api_versioned_url(self) -> str:
-        return f"{self.meta_graph_base_url.rstrip('/')}/{self.meta_graph_api_version}"
+        base = self.meta_fb_graph_base_url if self.is_unified_login else self.meta_graph_base_url
+        return f"{base.rstrip('/')}/{self.meta_graph_api_version}"
 
     def validate_runtime_secrets(self) -> None:
         """Validate required secrets at startup without logging credential values."""

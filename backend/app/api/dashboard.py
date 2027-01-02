@@ -163,6 +163,7 @@ def get_integration_status(
     return IntegrationStatusResponse(
         meta_configured=settings.meta_configured,
         meta_webhook_configured=settings.meta_webhook_configured,
+        meta_auth_mode=settings.active_auth_mode,
         meta_graph_api_version=settings.meta_graph_api_version,
         meta_redirect_uri=settings.meta_redirect_uri,
         meta_oauth_scopes=list(settings.meta_oauth_scopes),

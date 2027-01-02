@@ -13,6 +13,7 @@ export interface AuthResponse {
 export interface IntegrationStatus {
   meta_configured: boolean;
   meta_webhook_configured: boolean;
+  meta_auth_mode: "unified_login" | "instagram_login";
   meta_graph_api_version: string;
   meta_redirect_uri: string;
   meta_oauth_scopes: string[];

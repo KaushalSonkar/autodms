@@ -177,8 +177,12 @@ function AccountsContent() {
                 Official Meta OAuth — Minimum Required Permissions
               </p>
               <p className="mt-0.5 text-xs text-zinc-600 dark:text-zinc-400">
-                Uses Instagram API with Instagram Login ({status?.meta_graph_api_version || "v25.0"}).
-                Access tokens are Fernet-encrypted on the server and never exposed in browser code.
+                Uses{" "}
+                {status?.meta_auth_mode === "unified_login"
+                  ? "Instagram API with Unified Login (graph.facebook.com)"
+                  : "Instagram API with Instagram Login (graph.instagram.com)"}{" "}
+                ({status?.meta_graph_api_version || "v25.0"}). Access tokens are Fernet-encrypted on
+                the server and never exposed in browser code.
               </p>
               <div className="mt-2 flex flex-wrap gap-1.5">
                 {(

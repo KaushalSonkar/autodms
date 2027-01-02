@@ -229,6 +229,12 @@ export default function SettingsPage() {
               </p>
               <dl className="mt-2 space-y-1.5 font-mono text-[11px] text-zinc-600 dark:text-zinc-400">
                 <div>
+                  <span className="font-sans font-medium text-zinc-500">Auth Product:</span>{" "}
+                  {status.meta_auth_mode === "unified_login"
+                    ? "Instagram API with Unified Login (graph.facebook.com)"
+                    : "Instagram API with Instagram Login (graph.instagram.com)"}
+                </div>
+                <div>
                   <span className="font-sans font-medium text-zinc-500">Graph API Version:</span>{" "}
                   {status.meta_graph_api_version}
                 </div>

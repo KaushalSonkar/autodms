@@ -225,6 +225,61 @@ def test_oauth_connect_and_callback_flow(client: TestClient, db_session):
     assert acc_list.json()[0]["webhook_subscribed"] is True
 
 
+def test_unified_login_oauth_flow(client: TestClient, db_session, monkeypatch):
+    monkeypatch.setenv("META_CONFIG_ID", "111222333444555")
+    get_settings.cache_clear()
+    try:
+        _user, headers = _register_and_headers(client, "unified@example.com")
+
+        conn_resp = client.get("/api/instagram/connect-url", headers=headers)
+        assert conn_resp.status_code == 200
+        auth_url = conn_resp.json()["authorization_url"]
+        assert "facebook.com/v25.0/dialog/oauth" in auth_url
+        assert "config_id=111222333444555" in auth_url
+
+        status_resp = client.get("/api/system/status")
+        assert status_resp.json()["meta_auth_mode"] == "unified_login"
+
+        state = httpx.URL(auth_url).params["state"]
+        with respx.mock:
+            respx.get("https://graph.facebook.com/v25.0/oauth/access_token").mock(
+                return_value=httpx.Response(200, json={"access_token": "SUAT_SECRET_TOKEN"})
+            )
+            respx.get("https://graph.facebook.com/v25.0/me/assigned_instagram_accounts").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "id": "17841488888",
+                                "username": "unified_creator",
+                                "name": "Unified Creator",
+                                "profile_picture_url": "https://cdn.example.com/u.jpg",
+                            }
+                        ]
+                    },
+                )
+            )
+            respx.post("https://graph.facebook.com/v25.0/17841488888/subscribed_apps").mock(
+                return_value=httpx.Response(200, json={"success": True})
+            )
+
+            cb_resp = client.get(f"/api/instagram/callback?code=FB_CODE_123&state={state}")
+            assert cb_resp.status_code == 302
+            assert "connected=1" in cb_resp.headers["location"]
+            assert "unified_creator" in cb_resp.headers["location"]
+
+        doc = db_session.instagram_accounts.find_one({"instagram_user_id": "17841488888"})
+        assert doc is not None
+        assert doc["encrypted_access_token"] != "SUAT_SECRET_TOKEN"
+        assert doc["granted_scopes"] == "unified_login:111222333444555"
+        assert doc["token_expires_at"] is None
+        assert doc["webhook_subscribed"] is True
+    finally:
+        monkeypatch.delenv("META_CONFIG_ID", raising=False)
+        get_settings.cache_clear()
+
+
 def test_reels_fetching_and_multi_tenant_isolation(client: TestClient, db_session):
     user_a, headers_a = _register_and_headers(client, "usera@example.com")
     acc_a = _seed_ig_account(db_session, user_a["id"], ig_id="17841400001", username="acct_a")

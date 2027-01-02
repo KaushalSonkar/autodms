@@ -167,83 +167,123 @@ async def oauth_callback(
         return _error_redirect("OAuth session was already used. Please try connecting again.")
 
     meta_client = MetaInstagramClient()
-    try:
-        short_tok = await meta_client.exchange_code_for_short_lived_token(code)
-        long_tok = await meta_client.exchange_for_long_lived_token(short_tok.access_token)
-        profile = await meta_client.get_profile(long_tok.access_token)
-    except MetaAPIError as exc:
-        logger.warning("Instagram OAuth exchange failed: %s (code=%s)", exc.message, exc.error_code)
-        return _error_redirect(exc.message, target=target_url)
-    except Exception:
-        logger.exception("Unexpected error during Instagram OAuth exchange.")
-        return _error_redirect(
-            "Unexpected error connecting Instagram. Please try again.", target=target_url
-        )
+    now = utc_now()
+    connected_usernames: list[str] = []
+    webhook_warnings: list[str] = []
 
-    existing = db.instagram_accounts.find_one({"instagram_user_id": profile.instagram_user_id})
-    if existing and existing["user_id"] != oauth_state["user_id"]:
+    if settings.is_unified_login:
+        try:
+            tok = await meta_client.exchange_unified_code_for_token(code)
+            profiles = await meta_client.get_assigned_instagram_accounts(tok.access_token)
+        except MetaAPIError as exc:
+            logger.warning("Unified Login OAuth failed: %s (code=%s)", exc.message, exc.error_code)
+            return _error_redirect(exc.message, target=target_url)
+        except Exception:
+            logger.exception("Unexpected error during Unified Login OAuth exchange.")
+            return _error_redirect(
+                "Unexpected error connecting Instagram. Please try again.", target=target_url
+            )
+
+        if not profiles:
+            return _error_redirect(
+                "No Instagram account was selected during login. Please reconnect and select "
+                "your Instagram professional account inside Meta's Business Login prompt.",
+                target=target_url,
+            )
+
+        expires_at = now + timedelta(seconds=tok.expires_in) if tok.expires_in else None
+        encrypted_token = encrypt_secret(tok.access_token)
+        granted_scopes = f"unified_login:{settings.meta_config_id}"
+        short_user_id = None
+    else:
+        try:
+            short_tok = await meta_client.exchange_code_for_short_lived_token(code)
+            tok = await meta_client.exchange_for_long_lived_token(short_tok.access_token)
+            single_profile = await meta_client.get_profile(tok.access_token)
+            profiles = [single_profile]
+        except MetaAPIError as exc:
+            logger.warning("Instagram OAuth exchange failed: %s (code=%s)", exc.message, exc.error_code)
+            return _error_redirect(exc.message, target=target_url)
+        except Exception:
+            logger.exception("Unexpected error during Instagram OAuth exchange.")
+            return _error_redirect(
+                "Unexpected error connecting Instagram. Please try again.", target=target_url
+            )
+
+        expires_at = (
+            now + timedelta(seconds=tok.expires_in) if tok.expires_in else now + timedelta(days=60)
+        )
+        encrypted_token = encrypt_secret(tok.access_token)
+        granted_scopes = short_tok.permissions or ",".join(settings.meta_oauth_scopes)
+        short_user_id = short_tok.user_id
+
+    for profile in profiles:
+        existing = db.instagram_accounts.find_one({"instagram_user_id": profile.instagram_user_id})
+        if existing and existing["user_id"] != oauth_state["user_id"]:
+            if len(profiles) == 1:
+                return _error_redirect(
+                    "This Instagram account is already connected to another workspace. "
+                    "Disconnect it there first before reconnecting.",
+                    target=target_url,
+                )
+            continue
+
+        webhook_subscribed = False
+        webhook_error: Optional[str] = None
+        try:
+            await meta_client.subscribe_webhooks(
+                access_token=tok.access_token,
+                ig_user_id=profile.instagram_user_id,
+                fields=("comments", "messages"),
+            )
+            webhook_subscribed = True
+        except MetaAPIError as exc:
+            webhook_error = exc.message[:500]
+            webhook_warnings.append(webhook_error)
+            logger.warning(
+                "Connected @%s but webhook subscription failed: %s",
+                profile.username,
+                webhook_error,
+            )
+
+        fields_update = {
+            "app_scoped_id": profile.app_scoped_id or short_user_id,
+            "username": profile.username,
+            "name": profile.name,
+            "account_type": profile.account_type,
+            "profile_picture_url": profile.profile_picture_url,
+            "encrypted_access_token": encrypted_token,
+            "token_expires_at": expires_at,
+            "token_refreshed_at": now,
+            "granted_scopes": granted_scopes,
+            "webhook_subscribed": webhook_subscribed,
+            "webhook_subscribed_at": now if webhook_subscribed else None,
+            "webhook_last_error": webhook_error,
+            "updated_at": now,
+        }
+
+        if existing:
+            db.instagram_accounts.update_one({"_id": existing["_id"]}, {"$set": fields_update})
+        else:
+            db.instagram_accounts.insert_one(
+                {
+                    "_id": new_id(),
+                    "user_id": oauth_state["user_id"],
+                    "instagram_user_id": profile.instagram_user_id,
+                    "connected_at": now,
+                    **fields_update,
+                }
+            )
+        connected_usernames.append(profile.username)
+
+    if not connected_usernames:
         return _error_redirect(
-            "This Instagram account is already connected to another workspace. "
-            "Disconnect it there first before reconnecting.",
+            "Selected Instagram account(s) are already connected to another workspace.",
             target=target_url,
         )
 
-    now = utc_now()
-    expires_at = (
-        now + timedelta(seconds=long_tok.expires_in)
-        if long_tok.expires_in
-        else now + timedelta(days=60)
-    )
-    encrypted_token = encrypt_secret(long_tok.access_token)
-
-    webhook_subscribed = False
-    webhook_error: Optional[str] = None
-    try:
-        await meta_client.subscribe_webhooks(
-            access_token=long_tok.access_token,
-            ig_user_id=profile.instagram_user_id,
-            fields=("comments", "messages"),
-        )
-        webhook_subscribed = True
-    except MetaAPIError as exc:
-        webhook_error = exc.message[:500]
-        logger.warning(
-            "Connected @%s but webhook subscription failed: %s",
-            profile.username,
-            webhook_error,
-        )
-
-    fields_update = {
-        "app_scoped_id": profile.app_scoped_id or short_tok.user_id,
-        "username": profile.username,
-        "name": profile.name,
-        "account_type": profile.account_type,
-        "profile_picture_url": profile.profile_picture_url,
-        "encrypted_access_token": encrypted_token,
-        "token_expires_at": expires_at,
-        "token_refreshed_at": now,
-        "granted_scopes": short_tok.permissions or ",".join(settings.meta_oauth_scopes),
-        "webhook_subscribed": webhook_subscribed,
-        "webhook_subscribed_at": now if webhook_subscribed else None,
-        "webhook_last_error": webhook_error,
-        "updated_at": now,
-    }
-
-    if existing:
-        db.instagram_accounts.update_one({"_id": existing["_id"]}, {"$set": fields_update})
-    else:
-        db.instagram_accounts.insert_one(
-            {
-                "_id": new_id(),
-                "user_id": oauth_state["user_id"],
-                "instagram_user_id": profile.instagram_user_id,
-                "connected_at": now,
-                **fields_update,
-            }
-        )
-
-    params = {"connected": "1", "username": profile.username}
-    if webhook_error:
+    params = {"connected": "1", "username": ", ".join(connected_usernames)}
+    if webhook_warnings:
         params["webhook_warning"] = "Connected, but webhook subscription needs attention."
     return RedirectResponse(url=f"{target_url}?{urlencode(params)}", status_code=302)
 
@@ -286,7 +326,9 @@ async def refresh_account_token(
     meta_client = MetaInstagramClient()
     try:
         refreshed = await meta_client.refresh_long_lived_token(current_token)
-        profile = await meta_client.get_profile(refreshed.access_token)
+        profile = await meta_client.get_profile(
+            refreshed.access_token, ig_user_id=account["instagram_user_id"]
+        )
     except MetaAPIError as exc:
         raise HTTPException(
             status_code=exc.status_code if 400 <= exc.status_code < 500 else 502,

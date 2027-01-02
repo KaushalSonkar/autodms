@@ -61,11 +61,15 @@
       "required": true
     },
     "META_APP_ID": {
-      "description": "Instagram App ID from Meta Developer Dashboard (leave blank until your Meta App is created).",
+      "description": "Meta App ID (from Meta Developer Dashboard).",
       "required": false
     },
     "META_APP_SECRET": {
-      "description": "Instagram App Secret from Meta Developer Dashboard (leave blank until your Meta App is created).",
+      "description": "Meta App Secret (from App Settings -> Basic in Meta Developer Dashboard).",
+      "required": false
+    },
+    "META_CONFIG_ID": {
+      "description": "Unified Login Configuration ID (from Use cases -> API setup with Unified login). Required for newly created Meta apps.",
       "required": false
     },
     "ENABLE_BACKGROUND_WORKERS": {

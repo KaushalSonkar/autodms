@@ -1,9 +1,16 @@
-"""Official Meta Instagram API with Instagram Login client.
+"""Official Meta Instagram API client supporting BOTH login products:
 
-Uses graph.instagram.com (Business Login for Instagram) with updated scopes:
-- instagram_business_basic
-- instagram_business_manage_comments
-- instagram_business_manage_messages
+1. Instagram API with Unified Login (META_CONFIG_ID set — recommended/required for new apps)
+   - OAuth: https://www.facebook.com/{version}/dialog/oauth (with config_id)
+   - Token: GET https://graph.facebook.com/{version}/oauth/access_token
+   - Assets: GET https://graph.facebook.com/{version}/me/assigned_instagram_accounts
+   - API Host: https://graph.facebook.com/{version}
+   - Token Type: Business Integration System User Access Token (SUAT)
+
+2. Legacy Instagram API with Instagram Login (META_CONFIG_ID empty)
+   - OAuth: https://www.instagram.com/oauth/authorize
+   - Token: POST https://api.instagram.com/oauth/access_token -> ig_exchange_token
+   - API Host: https://graph.instagram.com/{version}
 
 All access tokens and client secrets remain strictly server-side and are never logged.
 """
@@ -84,7 +91,6 @@ def parse_meta_timestamp(raw: Optional[str]) -> Optional[datetime]:
     if not raw:
         return None
     try:
-        # Meta returns ISO timestamps like "2026-10-05T12:34:56+0000"
         cleaned = raw.replace("Z", "+00:00")
         if len(cleaned) >= 5 and cleaned[-5] in {"+", "-"} and ":" not in cleaned[-5:]:
             cleaned = f"{cleaned[:-2]}:{cleaned[-2:]}"
@@ -123,7 +129,7 @@ def _raise_for_meta_error(response: httpx.Response, fallback: str) -> None:
 
 
 def build_authorization_url(state: str) -> str:
-    """Build official Meta Business Login for Instagram authorization URL."""
+    """Build Meta OAuth authorization URL (Unified Login if META_CONFIG_ID is set, else legacy)."""
     settings = get_settings()
     if not settings.meta_configured:
         raise MetaAPIError(
@@ -131,6 +137,18 @@ def build_authorization_url(state: str) -> str:
             "and META_REDIRECT_URI in the backend environment.",
             status_code=503,
         )
+
+    if settings.is_unified_login:
+        params = {
+            "client_id": settings.meta_app_id,
+            "redirect_uri": settings.meta_redirect_uri,
+            "config_id": settings.meta_config_id,
+            "response_type": "code",
+            "state": state,
+        }
+        base = f"{settings.meta_fb_oauth_authorize_url.rstrip('/')}/{settings.meta_graph_api_version}/dialog/oauth"
+        return f"{base}?{urlencode(params)}"
+
     params = {
         "client_id": settings.meta_app_id,
         "redirect_uri": settings.meta_redirect_uri,
@@ -143,7 +161,7 @@ def build_authorization_url(state: str) -> str:
 
 
 class MetaInstagramClient:
-    """Async client wrapping official Instagram API with Instagram Login endpoints."""
+    """Async client supporting Unified Login (graph.facebook.com) and legacy Instagram Login."""
 
     def __init__(self, http_client: Optional[httpx.AsyncClient] = None) -> None:
         self.settings = get_settings()
@@ -154,9 +172,111 @@ class MetaInstagramClient:
             return self._external_client
         return httpx.AsyncClient(timeout=self.settings.meta_http_timeout_seconds)
 
+    async def _request(self, method: str, url: str, **kwargs) -> httpx.Response:
+        if self._external_client is not None:
+            return await self._external_client.request(method, url, **kwargs)
+        async with self._client() as client:
+            return await client.request(method, url, **kwargs)
+
+    # -------------------------------------------------------------------------
+    # Unified Login (Facebook Login for Business -> graph.facebook.com)
+    # -------------------------------------------------------------------------
+
+    async def exchange_unified_code_for_token(self, code: str) -> TokenResult:
+        """GET https://graph.facebook.com/{version}/oauth/access_token"""
+        clean_code = code.split("#", 1)[0].strip()
+        if not clean_code:
+            raise MetaAPIError("Authorization code is empty.", status_code=400)
+
+        url = f"{self.settings.graph_api_versioned_url}/oauth/access_token"
+        params = {
+            "client_id": self.settings.meta_app_id,
+            "client_secret": self.settings.meta_app_secret,
+            "redirect_uri": self.settings.meta_redirect_uri,
+            "code": clean_code,
+        }
+        resp = await self._request("GET", url, params=params)
+        if resp.status_code >= 400:
+            _raise_for_meta_error(
+                resp, "Failed to exchange Unified Login authorization code for access token."
+            )
+
+        payload = resp.json()
+        token = payload.get("access_token")
+        if not token:
+            raise MetaAPIError("Meta did not return a System User access token.", status_code=502)
+
+        expires_in = payload.get("expires_in")
+        return TokenResult(
+            access_token=token,
+            expires_in=int(expires_in) if expires_in is not None else None,
+        )
+
+    async def get_assigned_instagram_accounts(self, access_token: str) -> list[InstagramProfile]:
+        """GET https://graph.facebook.com/{version}/me/assigned_instagram_accounts"""
+        url = f"{self.settings.graph_api_versioned_url}/me/assigned_instagram_accounts"
+        params = {"fields": "id,username,name,profile_picture_url"}
+        headers = {"Authorization": f"Bearer {access_token}"}
+        resp = await self._request("GET", url, params=params, headers=headers)
+        if resp.status_code >= 400:
+            _raise_for_meta_error(
+                resp, "Failed to fetch assigned Instagram accounts from Meta Business Portfolio."
+            )
+
+        data = resp.json().get("data") or []
+        profiles: list[InstagramProfile] = []
+        for entry in data:
+            ig_id = str(entry.get("id") or "").strip()
+            if not ig_id:
+                continue
+            username = str(entry.get("username") or "").strip()
+            if not username:
+                # Fetch full IG profile node if username omitted in edge response
+                fetched = await self.get_profile_by_id(access_token, ig_id)
+                profiles.append(fetched)
+                continue
+            profiles.append(
+                InstagramProfile(
+                    instagram_user_id=ig_id,
+                    app_scoped_id=None,
+                    username=username,
+                    name=entry.get("name"),
+                    account_type="BUSINESS",
+                    profile_picture_url=entry.get("profile_picture_url"),
+                )
+            )
+        return profiles
+
+    async def get_profile_by_id(self, access_token: str, ig_user_id: str) -> InstagramProfile:
+        """GET https://graph.facebook.com/{version}/{ig-user-id}?fields=id,username,name,profile_picture_url"""
+        url = f"{self.settings.graph_api_versioned_url}/{ig_user_id}"
+        params = {"fields": "id,username,name,profile_picture_url"}
+        headers = {"Authorization": f"Bearer {access_token}"}
+        resp = await self._request("GET", url, params=params, headers=headers)
+        if resp.status_code >= 400:
+            _raise_for_meta_error(resp, "Failed to fetch Instagram account profile.")
+
+        data = resp.json()
+        resolved_id = str(data.get("id") or ig_user_id).strip()
+        username = str(data.get("username") or "").strip()
+        if not username:
+            raise MetaAPIError("Instagram profile response did not include a username.", status_code=502)
+
+        return InstagramProfile(
+            instagram_user_id=resolved_id,
+            app_scoped_id=None,
+            username=username,
+            name=data.get("name"),
+            account_type=data.get("account_type") or "PROFESSIONAL",
+            profile_picture_url=data.get("profile_picture_url"),
+        )
+
+    # -------------------------------------------------------------------------
+    # Legacy Instagram API with Instagram Login (graph.instagram.com)
+    # -------------------------------------------------------------------------
+
     async def exchange_code_for_short_lived_token(self, code: str) -> TokenResult:
         """POST https://api.instagram.com/oauth/access_token"""
-        # Meta appends '#_' to authorization codes in redirect URLs
         clean_code = code.split("#", 1)[0].strip()
         if not clean_code:
             raise MetaAPIError("Authorization code is empty.", status_code=400)
@@ -168,32 +288,26 @@ class MetaInstagramClient:
             "redirect_uri": self.settings.meta_redirect_uri,
             "code": clean_code,
         }
-
-        async def _call(client: httpx.AsyncClient) -> httpx.Response:
-            return await client.post(self.settings.meta_oauth_token_url, data=data)
-
-        if self._external_client is not None:
-            resp = await _call(self._external_client)
-        else:
-            async with self._client() as client:
-                resp = await _call(client)
-
+        resp = await self._request("POST", self.settings.meta_oauth_token_url, data=data)
         if resp.status_code >= 400:
             _raise_for_meta_error(resp, "Failed to exchange authorization code for access token.")
 
         payload = resp.json()
-        # Handle both {"data": [{...}]} (new Business Login format) and flat {...}
-        entry = payload["data"][0] if isinstance(payload.get("data"), list) and payload["data"] else payload
+        entry = (
+            payload["data"][0]
+            if isinstance(payload.get("data"), list) and payload["data"]
+            else payload
+        )
         token = entry.get("access_token")
         if not token:
             raise MetaAPIError("Meta did not return an access token.", status_code=502)
 
         raw_perms = entry.get("permissions")
-        if isinstance(raw_perms, list):
-            perms_str = ",".join(str(p) for p in raw_perms)
-        else:
-            perms_str = str(raw_perms) if raw_perms else None
-
+        perms_str = (
+            ",".join(str(p) for p in raw_perms)
+            if isinstance(raw_perms, list)
+            else (str(raw_perms) if raw_perms else None)
+        )
         user_id = str(entry["user_id"]) if entry.get("user_id") is not None else None
         return TokenResult(access_token=token, user_id=user_id, permissions=perms_str)
 
@@ -205,16 +319,7 @@ class MetaInstagramClient:
             "client_secret": self.settings.meta_app_secret,
             "access_token": short_lived_token,
         }
-
-        async def _call(client: httpx.AsyncClient) -> httpx.Response:
-            return await client.get(url, params=params)
-
-        if self._external_client is not None:
-            resp = await _call(self._external_client)
-        else:
-            async with self._client() as client:
-                resp = await _call(client)
-
+        resp = await self._request("GET", url, params=params)
         if resp.status_code >= 400:
             _raise_for_meta_error(resp, "Failed to upgrade to a long-lived Instagram access token.")
 
@@ -230,24 +335,25 @@ class MetaInstagramClient:
         )
 
     async def refresh_long_lived_token(self, long_lived_token: str) -> TokenResult:
-        """GET https://graph.instagram.com/refresh_access_token?grant_type=ig_refresh_token"""
-        url = f"{self.settings.meta_graph_base_url.rstrip('/')}/refresh_access_token"
-        params = {
-            "grant_type": "ig_refresh_token",
-            "access_token": long_lived_token,
-        }
-
-        async def _call(client: httpx.AsyncClient) -> httpx.Response:
-            return await client.get(url, params=params)
-
-        if self._external_client is not None:
-            resp = await _call(self._external_client)
+        """Refresh long-lived token (ig_refresh_token for legacy, fb_exchange_token for Unified)."""
+        if self.settings.is_unified_login:
+            url = f"{self.settings.graph_api_versioned_url}/oauth/access_token"
+            params = {
+                "grant_type": "fb_exchange_token",
+                "client_id": self.settings.meta_app_id,
+                "client_secret": self.settings.meta_app_secret,
+                "fb_exchange_token": long_lived_token,
+            }
         else:
-            async with self._client() as client:
-                resp = await _call(client)
+            url = f"{self.settings.meta_graph_base_url.rstrip('/')}/refresh_access_token"
+            params = {
+                "grant_type": "ig_refresh_token",
+                "access_token": long_lived_token,
+            }
 
+        resp = await self._request("GET", url, params=params)
         if resp.status_code >= 400:
-            _raise_for_meta_error(resp, "Failed to refresh long-lived Instagram access token.")
+            _raise_for_meta_error(resp, "Failed to refresh Instagram access token.")
 
         payload = resp.json()
         token = payload.get("access_token")
@@ -260,27 +366,32 @@ class MetaInstagramClient:
             expires_in=int(expires_in) if expires_in is not None else None,
         )
 
-    async def get_profile(self, access_token: str) -> InstagramProfile:
-        """GET /{version}/me?fields=id,user_id,username,name,account_type,profile_picture_url"""
+    async def get_profile(
+        self, access_token: str, ig_user_id: Optional[str] = None
+    ) -> InstagramProfile:
+        """Fetch Instagram profile using active API host."""
+        if self.settings.is_unified_login:
+            if ig_user_id:
+                return await self.get_profile_by_id(access_token, ig_user_id)
+            accounts = await self.get_assigned_instagram_accounts(access_token)
+            if not accounts:
+                raise MetaAPIError(
+                    "No Instagram account was assigned during login. "
+                    "Please reconnect and select your Instagram professional account.",
+                    status_code=400,
+                )
+            return accounts[0]
+
         url = f"{self.settings.graph_api_versioned_url}/me"
         params = {"fields": "id,user_id,username,name,account_type,profile_picture_url"}
         headers = {"Authorization": f"Bearer {access_token}"}
-
-        async def _call(client: httpx.AsyncClient) -> httpx.Response:
-            return await client.get(url, params=params, headers=headers)
-
-        if self._external_client is not None:
-            resp = await _call(self._external_client)
-        else:
-            async with self._client() as client:
-                resp = await _call(client)
-
+        resp = await self._request("GET", url, params=params, headers=headers)
         if resp.status_code >= 400:
             _raise_for_meta_error(resp, "Failed to fetch Instagram profile.")
 
         data = resp.json()
-        ig_user_id = str(data.get("user_id") or data.get("id") or "").strip()
-        if not ig_user_id:
+        resolved_ig_id = str(data.get("user_id") or data.get("id") or "").strip()
+        if not resolved_ig_id:
             raise MetaAPIError("Instagram profile response did not include a user ID.", status_code=502)
 
         app_scoped_id = str(data["id"]) if data.get("id") is not None else None
@@ -289,13 +400,17 @@ class MetaInstagramClient:
             raise MetaAPIError("Instagram profile response did not include a username.", status_code=502)
 
         return InstagramProfile(
-            instagram_user_id=ig_user_id,
+            instagram_user_id=resolved_ig_id,
             app_scoped_id=app_scoped_id,
             username=username,
             name=data.get("name"),
             account_type=data.get("account_type"),
             profile_picture_url=data.get("profile_picture_url"),
         )
+
+    # -------------------------------------------------------------------------
+    # Shared Graph Endpoints (work on both graph.facebook.com & graph.instagram.com)
+    # -------------------------------------------------------------------------
 
     async def subscribe_webhooks(
         self,
@@ -307,19 +422,9 @@ class MetaInstagramClient:
         url = f"{self.settings.graph_api_versioned_url}/{ig_user_id}/subscribed_apps"
         params = {"subscribed_fields": ",".join(fields)}
         headers = {"Authorization": f"Bearer {access_token}"}
-
-        async def _call(client: httpx.AsyncClient) -> httpx.Response:
-            return await client.post(url, params=params, headers=headers)
-
-        if self._external_client is not None:
-            resp = await _call(self._external_client)
-        else:
-            async with self._client() as client:
-                resp = await _call(client)
-
+        resp = await self._request("POST", url, params=params, headers=headers)
         if resp.status_code >= 400:
             _raise_for_meta_error(resp, "Failed to subscribe Instagram account to webhook events.")
-
         return resp.json()
 
     async def list_media(
@@ -345,19 +450,9 @@ class MetaInstagramClient:
         if before:
             params["before"] = before
         headers = {"Authorization": f"Bearer {access_token}"}
-
-        async def _call(client: httpx.AsyncClient) -> httpx.Response:
-            return await client.get(url, params=params, headers=headers)
-
-        if self._external_client is not None:
-            resp = await _call(self._external_client)
-        else:
-            async with self._client() as client:
-                resp = await _call(client)
-
+        resp = await self._request("GET", url, params=params, headers=headers)
         if resp.status_code >= 400:
             _raise_for_meta_error(resp, "Failed to fetch Instagram media from Meta API.")
-
         return resp.json()
 
     async def list_media_comments(
@@ -377,19 +472,9 @@ class MetaInstagramClient:
         if after:
             params["after"] = after
         headers = {"Authorization": f"Bearer {access_token}"}
-
-        async def _call(client: httpx.AsyncClient) -> httpx.Response:
-            return await client.get(url, params=params, headers=headers)
-
-        if self._external_client is not None:
-            resp = await _call(self._external_client)
-        else:
-            async with self._client() as client:
-                resp = await _call(client)
-
+        resp = await self._request("GET", url, params=params, headers=headers)
         if resp.status_code >= 400:
             _raise_for_meta_error(resp, "Failed to fetch comments for Instagram Reel.")
-
         return resp.json()
 
     async def send_private_reply(
@@ -399,13 +484,7 @@ class MetaInstagramClient:
         comment_id: str,
         message_text: str,
     ) -> dict[str, Any]:
-        """POST /{version}/{ig-user-id}/messages using recipient.comment_id (Official Private Replies API).
-
-        Meta policy limits:
-        - One private reply per comment_id.
-        - Must be sent within 7 days of comment creation (Live only during broadcast).
-        - Text max length: 1000 characters.
-        """
+        """POST /{version}/{ig-user-id}/messages using recipient.comment_id."""
         if len(message_text) > 1000:
             raise MetaAPIError("DM message exceeds Meta's 1,000-character limit.", status_code=400)
 
@@ -418,17 +497,7 @@ class MetaInstagramClient:
             "Authorization": f"Bearer {access_token}",
             "Content-Type": "application/json",
         }
-
-        async def _call(client: httpx.AsyncClient) -> httpx.Response:
-            return await client.post(url, json=payload, headers=headers)
-
-        if self._external_client is not None:
-            resp = await _call(self._external_client)
-        else:
-            async with self._client() as client:
-                resp = await _call(client)
-
+        resp = await self._request("POST", url, json=payload, headers=headers)
         if resp.status_code >= 400:
             _raise_for_meta_error(resp, "Meta API rejected the private DM reply.")
-
         return resp.json()
